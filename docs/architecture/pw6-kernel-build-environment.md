@@ -17,28 +17,28 @@ The host retains the config in `artifacts/hardware/milestone-2b/pw6-5.17.1.0.4.c
 
 ## Build and verification
 
-Use the Linux-only Nix `kernel-abi` shell and the checksum-verified Arm GNU toolchain for the Linux host architecture. On the Mac, the available Linux build environment is Docker Desktop on ARM64. The Nix image used for the investigation is `nixos/nix@sha256:bf1d938835ab96312f098fa6c2e9cab367728e0aad0646ee3e02a787c80d8fb8`. Extract the kernel into the Linux filesystem so case-sensitive paths retain their identity. Use a kernel source directory, a verified Arm GNU toolchain prefix and a new build output directory.
+Use the Linux-only Nix `kernel-abi` shell and the checksum-verified Arm GNU toolchain for the Linux host architecture. On the Mac, the available Linux build environment is Docker Desktop on ARM64. The Nix image used for the investigation is `nixos/nix@sha256:bf1d938835ab96312f098fa6c2e9cab367728e0aad0646ee3e02a787c80d8fb8`. Extract the kernel into the Linux filesystem so case-sensitive paths retain their identity. Keep the source, output and helper build directories separate.
 
 ```sh
 nix develop .#kernel-abi -c bash scripts/build-kernel-abi.sh \
-  "$kernel_source" "$target_config" "$arm_toolchain/bin/arm-none-eabi-" "$kernel_output"
+  "$kernel_source" "$target_config" "$arm_toolchain/bin/arm-none-eabi-" \
+  "$new_kernel_output" "$stock_kernel_image" "$stock_driver" "$reference_bin"
+
+nix develop .#kernel-abi -c bash scripts/build-native.sh \
+  "$kernel_output" "$arm_toolchain/bin/arm-none-eabi-" "$stock_driver" "$new_helper_output"
 ```
 
-The script checks config checksum and compiler identity, runs Kconfig for generated headers, and checks configuration and release before building `vmlinux modules` for the export table. The image is a local ABI analysis artifact. This build workflow provides no Kindle deployment step. `modules_prepare` alone does not provide `Module.symvers` for a kernel using modversions.
+The first script checks the config checksum and compiler identity, supplies only the reviewed CFA Kconfig declaration, runs `olddefconfig`, requires an unchanged config and exact kernel release, then runs `modules_prepare`. It recovers only the 63 required symbol records from the checksummed stock kernel image and writes a minimal `Module.symvers`; it does not build `vmlinux`, a kernel image or the full module set. The second script builds both helpers and verifies their ELF identities, symbol versions and target driver guards. Neither script deploys or loads a module.
 
-The recorded attempt verified the Linux compiler archive and ran the expected GCC and linker in the Nix container. For that container, the standalone Arm binaries used the loader and glibc libraries from `PAPERDROP_HOST_LIBC` in its disposable `/lib`. An initial global `LD_LIBRARY_PATH` override interfered with Kconfig shell probes. With that override removed, `make olddefconfig` built `scripts/kconfig/conf` and failed with one source error:
+The original source attempt failed because the Amazon archive omits `drivers/misc/mediatek/cfa/Kconfig` while the target config has `CONFIG_MTK_CFA=m`. The reviewed `native/pw6-5.17.1.0.4/cfa.Kconfig` tristate shim removes that Kconfig-only blocker without inventing implementation source. The missing file is not treated as evidence about the runtime CFA module.
 
-```text
-drivers/misc/mediatek/Kconfig:65: can't open file "drivers/misc/mediatek/cfa/Kconfig"
-```
+The completed offline build produced `Module.symvers` SHA-256 `a619f317b100523cdd4fe0d947c1c7e493b97ce5d8b1eacfb18e9226b57e295e` and the two helper hashes recorded in the target profile. The complete reproducible build log is `artifacts/hardware/milestone-2b/reproducible-native-build.log`. The original failed attempt remains in `kernel-build-clean.log` as historical evidence.
 
-The archive member lists contain the parent Kconfig but omit the referenced directory. The running config has `CONFIG_MTK_CFA=m`. The build stopped before generating `include/generated/autoconf.h` and `Module.symvers`. A complete matching source tree or independently attested running-kernel exports and matching generated headers are needed to proceed. The local log is `artifacts/hardware/milestone-2b/kernel-build-clean.log`.
-
-When a generated export table is available, compare every required export and the overlapping CRCs from the actual stock module. The tool reports absent symbols and mismatches, and the private driver ABI remains a separate gate.
+For an independent audit without writing an export table:
 
 ```sh
 nix develop -c python3 scripts/audit-helper-abi.py \
-  "$stock_driver" "$kodrop_checkout/bin" --kernel-symvers "$kernel_output/Module.symvers"
+  "$stock_driver" "$reference_bin" --kernel-image "$stock_kernel_image"
 ```
 
-[Helper compatibility matrix](pw6-helper-abi-compatibility.md) · [Milestone status](../milestones/milestone-2b-results.md)
+[Target profile](../../native/pw6-5.17.1.0.4/profile.md) · [Helper compatibility matrix](pw6-helper-abi-compatibility.md) · [Milestone status](../milestones/milestone-2b-results.md)
