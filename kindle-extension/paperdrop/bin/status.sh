@@ -7,9 +7,9 @@ message='No capability report yet'
 case "$run" in
     run.[a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9])
         if [ "$(cat "$base/$run/status.txt" 2>/dev/null)" = 'exit=0' ]; then
-            message='Report saved. AirDrop is blocked.'
+            message='Last PaperDrop command completed. Fetch the report.'
         else
-            message='Capability check failed. Fetch the report.'
+            message='Last PaperDrop command failed. Fetch the report.'
         fi
         ;;
 esac

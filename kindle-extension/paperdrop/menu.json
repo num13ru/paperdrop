@@ -4,6 +4,7 @@
       "name": "PaperDrop",
       "items": [
         { "name": "Check capabilities", "action": "sh bin/run.sh" },
+        { "name": "Receive for 120 seconds", "action": "sh bin/run.sh receive" },
         { "name": "Show status", "action": "sh bin/status.sh" }
       ]
     }

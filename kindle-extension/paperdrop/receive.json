@@ -1,0 +1,7 @@
+{
+  "receiver_name": "PaperDrop",
+  "destination": "/mnt/us/documents",
+  "max_transfer_bytes": 268435456,
+  "native_radio_enabled": true,
+  "receive_seconds": 120
+}

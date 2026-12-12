@@ -2,7 +2,50 @@ use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 
-use owly_awdl::driver::Running;
+#[cfg(target_os = "linux")]
+use owly_awdl::MacAddr;
+#[cfg(target_os = "linux")]
+use paperdrop_radio::linux_lab;
+use tokio::sync::oneshot;
+use tokio::task::JoinHandle;
+
+use crate::config::Config;
+
+#[cfg(target_os = "linux")]
+pub use paperdrop_radio::session::NativeSession;
+#[cfg(not(target_os = "linux"))]
+pub struct NativeSession;
+
+#[cfg(target_os = "linux")]
+pub fn prepare_native(config: &Config) -> io::Result<Option<NativeSession>> {
+    if config.native_radio_enabled {
+        NativeSession::prepare(config.receive_seconds).map(Some)
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn prepare_native(config: &Config) -> io::Result<Option<NativeSession>> {
+    if config.native_radio_enabled {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "native radio requires Linux",
+        ))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl NativeSession {
+    pub fn check(&self) -> io::Result<()> {
+        Ok(())
+    }
+    pub fn cleanup(self) -> io::Result<()> {
+        Ok(())
+    }
+}
 use rustix::fs::{Access, AtFlags, CWD, accessat, statvfs};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -125,26 +168,114 @@ pub const CAPABILITIES: &[Capability] = &{
 #[derive(Debug, Serialize)]
 pub struct Blocked {
     pub reason: Unavailable,
-    pub detail: &'static str,
+    pub detail: String,
 }
 
-/// Production entry point at Owly's driver boundary. The platform currently
-/// cannot provide the verified `Air` and `Netif` that `driver::spawn` needs.
-pub fn start_pw6() -> Result<Running, Blocked> {
-    match recovery_pending() {
-        Ok(true) => Err(Blocked {
-            reason: Unavailable::RecoveryRequired,
-            detail: "a radio recovery marker is present",
-        }),
-        Err(_) => Err(Blocked {
-            reason: Unavailable::InvalidDeviceState,
-            detail: "the radio recovery state could not be read",
-        }),
-        Ok(false) => Err(Blocked {
-            reason: Unavailable::MissingImplementation,
-            detail: "PW6 has no verified AWDL radio and IPv6 transport in this build",
-        }),
+/// A running native transport. Stopping it closes packet/device descriptors;
+/// the session controller remains responsible for radio and module restoration.
+pub struct RadioSession {
+    stop: Option<oneshot::Sender<()>>,
+    task: Option<JoinHandle<io::Result<()>>>,
+}
+
+impl RadioSession {
+    pub async fn wait(&mut self) -> io::Result<()> {
+        let Some(task) = self.task.take() else {
+            return Ok(());
+        };
+        match task.await {
+            Ok(result) => result,
+            Err(error) => Err(io::Error::other(format!("radio task failed: {error}"))),
+        }
     }
+
+    pub async fn stop(mut self) -> io::Result<()> {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        self.wait().await
+    }
+}
+
+/// Attach the KODrop-derived transport to resources prepared by the explicit
+/// native session controller. This function itself performs no module loading,
+/// monitor-mode change, channel request, or radio restoration.
+#[cfg(target_os = "linux")]
+pub async fn start_pw6(config: &Config) -> Result<RadioSession, Blocked> {
+    match recovery_pending() {
+        Ok(true) => {
+            return Err(Blocked {
+                reason: Unavailable::RecoveryRequired,
+                detail: "a radio recovery marker is present".into(),
+            });
+        }
+        Err(error) => {
+            return Err(Blocked {
+                reason: Unavailable::InvalidDeviceState,
+                detail: format!("the radio recovery state could not be read: {error}"),
+            });
+        }
+        Ok(false) => {}
+    }
+    if !config.native_radio_enabled {
+        return Err(Blocked {
+            reason: Unavailable::UnverifiedOperation,
+            detail: "native radio is disabled; set native_radio_enabled only for an approved test"
+                .into(),
+        });
+    }
+    let source = fs::read_to_string("/sys/class/net/wlan0/address")
+        .ok()
+        .and_then(|value| value.trim().parse::<MacAddr>().ok())
+        .ok_or_else(|| Blocked {
+            reason: Unavailable::InvalidDeviceState,
+            detail: "could not read a valid wlan0 MAC address".into(),
+        })?;
+    let (stop, stopped) = oneshot::channel();
+    let (ready, readiness) = oneshot::channel();
+    let seconds = config.receive_seconds + 5;
+    let task = tokio::spawn(linux_lab::run(linux_lab::Options {
+        source,
+        channel: 44,
+        seconds,
+        until_stopped: false,
+        budget: 10_752 + config.receive_seconds as usize * 128,
+        wait_ack: false,
+        tx_only: false,
+        rx_check: false,
+        tun_check: false,
+        allow_ap_channel: false,
+        bootstrap_tx: true,
+        tun: Some("paperdrop0".into()),
+        monitor: "radiotap0".into(),
+        stop: Some(stopped),
+        ready: Some(ready),
+    }));
+    let mut session = RadioSession {
+        stop: Some(stop),
+        task: Some(task),
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(10), readiness).await {
+        Ok(Ok(())) => Ok(session),
+        _ => {
+            let detail = match session.wait().await {
+                Ok(()) => "radio stopped before becoming ready".into(),
+                Err(error) => error.to_string(),
+            };
+            Err(Blocked {
+                reason: Unavailable::UnverifiedOperation,
+                detail,
+            })
+        }
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+pub async fn start_pw6(_config: &Config) -> Result<RadioSession, Blocked> {
+    Err(Blocked {
+        reason: Unavailable::UnsupportedOperation,
+        detail: "the native radio backend requires Linux".into(),
+    })
 }
 
 fn recovery_pending() -> io::Result<bool> {

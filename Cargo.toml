@@ -5,15 +5,22 @@ edition = "2024"
 rust-version = "1.97"
 publish = false
 
+[workspace]
+members = ["radio"]
+
 [dependencies]
 owly-airdrop = { path = "vendor/owly-airdrop", features = ["mdns"] }
 owly-awdl = { git = "https://github.com/t4t5/owly.git", rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", features = ["driver"] }
+paperdrop-radio = { path = "radio" }
 rustix = { version = "1.1", features = ["fs", "process"] }
+libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "signal", "sync", "time"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "rt"] }

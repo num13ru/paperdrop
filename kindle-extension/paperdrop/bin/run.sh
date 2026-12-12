@@ -9,6 +9,8 @@ base=/mnt/us/paperdrop
 mkdir -p "$base"
 run=$(mktemp -d "$base/run.XXXXXX")
 binary=$bin_dir/paperdrop
+mode=${1:-check}
+case "$mode" in check|receive) ;; *) exit 2 ;; esac
 
 check() {
     expected=$(cat "$bin_dir/paperdrop.sha256") || return
@@ -26,7 +28,13 @@ check() {
 }
 
 result=0
-check > "$run/report.log" 2>&1 || result=$?
+if [ "$mode" = receive ]; then
+    {
+        check && "$binary" --config "$bin_dir/receive.json" receive
+    } > "$run/report.log" 2>&1 || result=$?
+else
+    check > "$run/report.log" 2>&1 || result=$?
+fi
 printf 'exit=%s\n' "$result" > "$run/status.txt"
 marker=$(mktemp "$base/.latest.XXXXXX")
 trap 'rm -f "$marker"' EXIT

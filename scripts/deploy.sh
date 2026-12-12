@@ -11,6 +11,14 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 extension=/extensions/paperdrop
 bundle=kindle-extension/paperdrop
 binary=target/armv7-unknown-linux-musleabihf/release/paperdrop
+modules=(
+    artifacts/hardware/milestone-2b/target-build/rx-helper/kodrop_rx_probe.ko
+    artifacts/hardware/milestone-2b/target-build/tx-helper/kodrop_tx_probe.ko
+)
+module_hashes=(
+    ab4ce79ee6d5a000dbe4098a6064eeb6a66f594cc6aac2caf6121373856cbc5c
+    1004b520cef8884503bf855f832724821df06cb40b02ca9fe65ea7f11fa193c3
+)
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
 
@@ -25,6 +33,22 @@ if [[ $1 == install ]]; then
         echo 'Build the static Kindle ARMv7 release first.' >&2
         exit 1
     fi
+    for index in "${!modules[@]}"; do
+        module=${modules[$index]}
+        if [[ ! -s $module ]]; then
+            echo "Build and verify the firmware-matched helpers first: $module" >&2
+            exit 1
+        fi
+        if command -v sha256sum >/dev/null 2>&1; then
+            digest=$(sha256sum < "$module")
+        else
+            digest=$(shasum -a 256 < "$module")
+        fi
+        if [[ ${digest%% *} != "${module_hashes[$index]}" ]]; then
+            echo "Refusing an unreviewed helper artifact: $module" >&2
+            exit 1
+        fi
+    done
     mtp ls --json /extensions > "$scratch/extensions.json"
     if ! python3 -c '
 import json, sys
@@ -46,7 +70,13 @@ with open(sys.argv[1]) as source:
     mtp put "$scratch/paperdrop.sha256" "$extension/bin/paperdrop.sha256" --verify
     mtp put "$bundle/bin/run.sh" "$extension/bin/run.sh" --verify
     mtp put "$bundle/bin/status.sh" "$extension/bin/status.sh" --verify
+    for module in "${modules[@]}"; do
+        mtp put "$module" "$extension/bin/${module##*/}" --verify
+    done
+    mtp put licenses/kernel-modules-GPL-2.0.txt "$extension/KERNEL-MODULES-LICENSE.txt" --verify
+    mtp put licenses/kodrop-backend-MIT.txt "$extension/KODROP-BACKEND-LICENSE.txt" --verify
     mtp put vendor/owly-airdrop/LICENSE "$extension/OWLY-LICENSE.txt" --verify
+    mtp put "$bundle/receive.json" "$extension/bin/receive.json" --verify
     mtp put "$bundle/config.xml" "$extension/config.xml" --verify
     mtp put "$bundle/menu.json" "$extension/menu.json" --verify
     echo 'Unplug USB, then select PaperDrop → Check capabilities in KUAL.'

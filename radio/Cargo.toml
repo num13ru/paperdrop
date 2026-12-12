@@ -1,0 +1,19 @@
+[package]
+name = "paperdrop-radio"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+license = "MIT"
+publish = false
+
+[dependencies]
+libc = "0.2"
+owly-awdl = { git = "https://github.com/t4t5/owly.git", rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", features = ["driver"] }
+tokio = { version = "1", features = ["macros", "net", "rt", "signal", "sync", "time"] }
+
+[lints.rust]
+# Linux FFI is isolated here; the main paperdrop crate still forbids unsafe code.
+unsafe_code = "allow"
+
+[lints.clippy]
+undocumented_unsafe_blocks = "deny"

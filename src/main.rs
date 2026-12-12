@@ -10,8 +10,21 @@ use serde_json::{Value, json};
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const USAGE: &str = "Usage: paperdrop [--config FILE] [--version|capabilities|doctor|receive]";
 
-fn main() -> ExitCode {
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> ExitCode {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let [command, state] = args.as_slice()
+        && command == "__paperdrop-radio-watch"
+    {
+        return match paperdrop_radio::session::watch(Path::new(state)) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("paperdrop radio recovery: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (path, command) = match args.as_slice() {
         [command] => (None, command),
         [flag, path, command] if flag == "--config" => (Some(Path::new(path)), command),
@@ -31,8 +44,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         Some("capabilities" | "doctor" | "receive") => {
-            let result =
-                Config::load(path).and_then(|config| run(command.to_str().unwrap(), &config));
+            let result = match Config::load(path) {
+                Ok(config) => run(command.to_str().unwrap(), &config).await,
+                Err(error) => Err(error),
+            };
             match result {
                 Ok(code) => code,
                 Err(error) => {
@@ -48,7 +63,7 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(command: &str, config: &Config) -> io::Result<ExitCode> {
+async fn run(command: &str, config: &Config) -> io::Result<ExitCode> {
     match command {
         "capabilities" => event(json!({
             "event": "capabilities",
@@ -57,8 +72,12 @@ fn run(command: &str, config: &Config) -> io::Result<ExitCode> {
             "os": std::env::consts::OS,
             "integration": "owly",
             "owly_revision": radio::OWLY_REVISION,
-            "native_airdrop": "radio_blocked",
-            "available_radio_operations": [],
+            "native_airdrop": if config.native_radio_enabled { "unverified" } else { "disabled" },
+            "available_radio_operations": if config.native_radio_enabled {
+                vec!["native_receive"]
+            } else {
+                Vec::new()
+            },
             "operations": radio::CAPABILITIES,
         }))?,
         "doctor" => {
@@ -73,17 +92,36 @@ fn run(command: &str, config: &Config) -> io::Result<ExitCode> {
         }
         "receive" => {
             event(json!({"event": "checking_capabilities"}))?;
-            let blocked = match radio::start_pw6() {
-                Err(blocked) => blocked,
-                Ok(transport) => {
-                    transport.stop();
-                    return Err(io::Error::other(
-                        "the production receiver has no stream integration",
-                    ));
+            let native = radio::prepare_native(config)?;
+            let mut transport = match radio::start_pw6(config).await {
+                Err(blocked) => {
+                    event(json!({"event": "blocked", "radio": blocked}))?;
+                    return Ok(ExitCode::FAILURE);
                 }
+                Ok(transport) => transport,
             };
-            event(json!({"event": "blocked", "radio": blocked}))?;
-            return Ok(ExitCode::FAILURE);
+            event(json!({"event": "receiving", "seconds": config.receive_seconds}))?;
+            let result = tokio::select! {
+                result = receiver::serve(config, "paperdrop0", config.receive_seconds) => result,
+                result = transport.wait() => result,
+                result = async {
+                    loop {
+                        if let Some(native) = &native {
+                            native.check()?;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    }
+                    #[allow(unreachable_code)]
+                    { Ok::<(), io::Error>(()) }
+                } => result,
+            };
+            let stopped = transport.stop().await;
+            let restored = match native {
+                Some(native) => native.cleanup(),
+                None => Ok(()),
+            };
+            result.and(stopped).and(restored)?;
+            return Ok(ExitCode::SUCCESS);
         }
         _ => unreachable!("command was validated"),
     }
