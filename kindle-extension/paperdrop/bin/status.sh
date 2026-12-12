@@ -1,0 +1,19 @@
+#!/bin/sh
+set -eu
+
+base=/mnt/us/paperdrop
+run=$(cat "$base/latest-run.txt" 2>/dev/null) || run=
+message='No capability report yet'
+case "$run" in
+    run.[a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9][a-zA-Z0-9])
+        if [ "$(cat "$base/$run/status.txt" 2>/dev/null)" = 'exit=0' ]; then
+            message='Report saved. AirDrop is blocked.'
+        else
+            message='Capability check failed. Fetch the report.'
+        fi
+        ;;
+esac
+printf '%s\n' "$message"
+if command -v eips >/dev/null 2>&1; then
+    eips 1 1 "$message"
+fi

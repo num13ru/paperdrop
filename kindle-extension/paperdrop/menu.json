@@ -1,0 +1,11 @@
+{
+  "items": [
+    {
+      "name": "PaperDrop",
+      "items": [
+        { "name": "Check capabilities", "action": "sh bin/run.sh" },
+        { "name": "Show status", "action": "sh bin/status.sh" }
+      ]
+    }
+  ]
+}

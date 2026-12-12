@@ -1,0 +1,23 @@
+[package]
+name = "paperdrop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97"
+publish = false
+
+[dependencies]
+owly-airdrop = { path = "vendor/owly-airdrop", features = ["mdns"] }
+owly-awdl = { git = "https://github.com/t4t5/owly.git", rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", features = ["driver"] }
+rustix = { version = "1.1", features = ["fs", "process"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+
+[dev-dependencies]
+tokio = { version = "1", features = ["io-util", "macros", "rt"] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
+
+[lints.rust]
+unsafe_code = "forbid"

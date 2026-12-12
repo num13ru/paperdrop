@@ -1,0 +1,68 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+if [[ $# != 2 || ! $2 =~ ^(0x[[:xdigit:]]+|[0-9]+)$ || ! $1 =~ ^(install|fetch)$ ]]; then
+    echo 'Usage: bash scripts/deploy.sh <install|fetch> <Kindle USB location>' >&2
+    exit 2
+fi
+location=$2
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+
+extension=/extensions/paperdrop
+bundle=kindle-extension/paperdrop
+binary=target/armv7-unknown-linux-musleabihf/release/paperdrop
+scratch=$(mktemp -d)
+trap 'rm -rf -- "$scratch"' EXIT
+
+mtp() {
+    local action=$1
+    shift
+    mtp-rs "$action" --location "$location" "$@"
+}
+
+if [[ $1 == install ]]; then
+    if [[ ! -s $binary ]] || ! sh scripts/check-elf.sh "$binary" >/dev/null; then
+        echo 'Build the static Kindle ARMv7 release first.' >&2
+        exit 1
+    fi
+    mtp ls --json /extensions > "$scratch/extensions.json"
+    if ! python3 -c '
+import json, sys
+with open(sys.argv[1]) as source:
+    sys.exit(any(item["filename"].lower() == "paperdrop" for item in json.load(source)["objects"]))
+' "$scratch/extensions.json"; then
+        echo 'Cannot confirm that the PaperDrop extension path is unused.' >&2
+        exit 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1; then
+        digest=$(sha256sum < "$binary")
+    else
+        digest=$(shasum -a 256 < "$binary")
+    fi
+    printf '%s\n' "${digest%% *}" > "$scratch/paperdrop.sha256"
+    mtp mkdir "$extension"
+    mtp mkdir "$extension/bin"
+    mtp put "$binary" "$extension/bin/paperdrop" --verify
+    mtp put "$scratch/paperdrop.sha256" "$extension/bin/paperdrop.sha256" --verify
+    mtp put "$bundle/bin/run.sh" "$extension/bin/run.sh" --verify
+    mtp put "$bundle/bin/status.sh" "$extension/bin/status.sh" --verify
+    mtp put vendor/owly-airdrop/LICENSE "$extension/OWLY-LICENSE.txt" --verify
+    mtp put "$bundle/config.xml" "$extension/config.xml" --verify
+    mtp put "$bundle/menu.json" "$extension/menu.json" --verify
+    echo 'Unplug USB, then select PaperDrop → Check capabilities in KUAL.'
+else
+    data=/paperdrop
+    mtp get "$data/latest-run.txt" "$scratch/latest-run.txt"
+    run=$(cat "$scratch/latest-run.txt")
+    if [[ ! $run =~ ^run\.[[:alnum:]]{6}$ ]]; then
+        echo 'Invalid PaperDrop run marker.' >&2
+        exit 1
+    fi
+    mtp get "$data/$run/report.log" "$scratch/report.log"
+    mtp get "$data/$run/status.txt" "$scratch/status.txt"
+    mkdir -p artifacts/hardware
+    destination=$(mktemp -d "artifacts/hardware/$run.XXXXXX")
+    cp "$scratch/report.log" "$scratch/status.txt" "$destination/"
+    printf 'Saved evidence in %s\n' "$destination"
+    grep -Fxq 'exit=0' "$destination/status.txt"
+fi
