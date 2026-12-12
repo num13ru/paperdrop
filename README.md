@@ -2,6 +2,8 @@
 
 PaperDrop is building a native AirDrop receiver for the Kindle Paperwhite 12th generation. Milestone 1 provides a read-only application verified on PW6 firmware 5.17.1.0.4, a pinned Owly protocol integration, and storage tested on the development host. Native reception on this target is **radio blocked**. `receive` exits with an explicit error before radio or listener startup. [Milestone results](docs/milestones/milestone-1-results.md)
 
+The driver-assisted port is blocked at the exact-target kernel build. The recovered configuration enables a component whose Kconfig is absent from Amazon’s source archive, and the published KODrop modules target a different kernel ABI. [Milestone 2B results](docs/milestones/milestone-2b-results.md)
+
 ## Build and check
 
 The pinned environment includes Rust, the ARMv7 musl target and LLVM. Use `nix develop path:.` in a checkout with untracked files.

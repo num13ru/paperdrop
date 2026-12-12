@@ -38,17 +38,36 @@
           in
           {
             name = system;
-            value.default = pkgs.mkShell {
-              PAPERDROP_ARM_CC = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
-              PAPERDROP_ARM_AR = "${pkgs.llvmPackages.llvm}/bin/llvm-ar";
-              packages = [
-                rust
-                pkgs.file
-                pkgs.llvmPackages.llvm
-                pkgs.nixfmt
-                pkgs.python3
-                pkgs.shellcheck
-              ];
+            value = {
+              default = pkgs.mkShell {
+                PAPERDROP_ARM_CC = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+                PAPERDROP_ARM_AR = "${pkgs.llvmPackages.llvm}/bin/llvm-ar";
+                packages = [
+                  rust
+                  pkgs.file
+                  pkgs.llvmPackages.llvm
+                  pkgs.nixfmt
+                  pkgs.python3
+                  pkgs.shellcheck
+                ];
+              };
+            }
+            // pkgs.lib.optionalAttrs pkgs.stdenv.isLinux {
+              kernel-abi = pkgs.mkShell {
+                PAPERDROP_HOST_LIBC = "${pkgs.stdenv.cc.libc}/lib";
+                packages = with pkgs; [
+                  bc
+                  bison
+                  cpio
+                  elfutils
+                  flex
+                  gnumake
+                  openssl
+                  perl
+                  pkg-config
+                  xz
+                ];
+              };
             };
           }
         ) systems
