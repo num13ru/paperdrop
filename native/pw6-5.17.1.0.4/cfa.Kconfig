@@ -1,0 +1,4 @@
+# The Amazon archive sources this missing declaration. The running config
+# records MTK_CFA=m. This shim is for external-module header preparation only.
+config MTK_CFA
+	tristate "MediaTek CFA"

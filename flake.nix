@@ -62,9 +62,11 @@
                   elfutils
                   flex
                   gnumake
+                  llvmPackages.llvm
                   openssl
                   perl
                   pkg-config
+                  python3
                   xz
                 ];
               };
