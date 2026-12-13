@@ -103,10 +103,12 @@ elif [[ $1 == update ]]; then
     next=$extension/bin/paperdrop.app.next
     binary_digest=$(digest "$binary")
     printf '%s\n' "${binary_digest%% *}" > "$scratch/paperdrop.app.sha256"
+    backup_source=$active
     if ! { mtp get "$active" "$scratch/old-app" && mtp get "$active.sha256" "$scratch/old-app.sha256"; }; then
         # Bootstrap the separate UI slot from an existing diagnostic install.
-        mtp get "$extension/bin/paperdrop" "$scratch/old-app"
-        mtp get "$extension/bin/paperdrop.sha256" "$scratch/old-app.sha256"
+        backup_source=$extension/bin/paperdrop
+        mtp get "$backup_source" "$scratch/old-app"
+        mtp get "$backup_source.sha256" "$scratch/old-app.sha256"
     fi
     old_digest=$(digest "$scratch/old-app")
     expected_old=$(cat "$scratch/old-app.sha256")
@@ -114,8 +116,8 @@ elif [[ $1 == update ]]; then
         echo 'The installed UI binary does not match its checksum; update refused.' >&2
         exit 1
     fi
-    mtp cp "$active" "$previous" --replace
-    mtp cp "$active.sha256" "$previous.sha256" --replace
+    mtp cp "$backup_source" "$previous" --replace
+    mtp cp "$backup_source.sha256" "$previous.sha256" --replace
     mtp get "$previous" "$scratch/previous-app"
     cmp "$scratch/old-app" "$scratch/previous-app"
     mtp rm --yes "$next" >/dev/null 2>&1 || true
