@@ -85,7 +85,7 @@ pub enum UiAction {
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Control {
+pub(crate) enum Control {
     Accept,
     Decline,
     Exit,
@@ -166,6 +166,16 @@ impl Layout {
         }
     }
 
+    pub(crate) fn button_rect(self, control: Control) -> Rect {
+        match control {
+            Control::Accept => self.accept,
+            Control::Decline => self.decline,
+            Control::Exit => self.exit,
+            Control::ContinueReceiving => self.continue_receiving,
+            Control::CancelAndExit => self.cancel_and_exit,
+        }
+    }
+
     fn control_at(self, app: &App, point: Point) -> Option<Control> {
         let point = Point {
             x: point.x.min(u16::MAX - 1),
@@ -175,10 +185,10 @@ impl Layout {
             if contains(self.continue_receiving, point) {
                 return Some(Control::ContinueReceiving);
             }
-            if contains(self.cancel_and_exit, point) || contains(self.exit, point) {
+            if contains(self.cancel_and_exit, point) {
                 return Some(Control::CancelAndExit);
             }
-            return None;
+            return contains(self.exit, point).then_some(Control::Exit);
         }
         if app.phase == Phase::IncomingTransfer && app.answered.is_none() {
             if contains(self.decline, point) {
@@ -341,6 +351,10 @@ impl App {
         }
     }
 
+    pub(crate) fn pressed_control(&self) -> Option<Control> {
+        self.pressed.map(|pressed| pressed.control)
+    }
+
     pub fn handle_touch(&mut self, event: TouchEvent, width: u16, height: u16) -> Option<UiAction> {
         match event {
             TouchEvent::Cancel => {
@@ -348,11 +362,12 @@ impl App {
                 None
             }
             TouchEvent::Press(point) => {
-                let control = Layout::new(width, height).control_at(self, point)?;
-                self.pressed = Some(PressedControl {
-                    control,
-                    generation: self.generation,
-                });
+                self.pressed = Layout::new(width, height)
+                    .control_at(self, point)
+                    .map(|control| PressedControl {
+                        control,
+                        generation: self.generation,
+                    });
                 None
             }
             TouchEvent::Release(point) => {
@@ -433,6 +448,7 @@ impl App {
                 None
             }
             Control::CancelAndExit => self.begin_stop(true),
+            Control::Exit if self.confirm_exit => self.begin_stop(true),
             Control::Exit => {
                 if self.phase == Phase::Receiving {
                     self.confirm_exit = true;
@@ -594,6 +610,23 @@ mod tests {
             app.handle_touch(TouchEvent::Release(point), 1272, 1696),
             None
         );
+    }
+
+    #[test]
+    fn unsupported_accept_never_enters_the_pressed_state() {
+        let mut app = discoverable();
+        let mut offer = incoming(10);
+        offer.acceptable = false;
+        app.apply(AppEvent::Incoming(offer), Instant::now());
+        let layout = Layout::new(1272, 1696);
+        assert_eq!(tap(&mut app, layout.accept), None);
+        assert_eq!(app.pressed_control(), None);
+        let point = Point {
+            x: (layout.accept.x + 10) as u16,
+            y: (layout.accept.y + 10) as u16,
+        };
+        assert_eq!(app.handle_touch(TouchEvent::Press(point), 1272, 1696), None);
+        assert_eq!(app.pressed_control(), None);
     }
 
     #[test]

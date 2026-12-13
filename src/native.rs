@@ -243,9 +243,22 @@ mod platform {
                 if ready.input.readable {
                     for input in touch.drain()? {
                         let before = (app.phase(), app.confirm_exit);
+                        let previous_press = app.pressed_control();
                         let action = app.handle_touch(input, frame.width(), frame.height());
+                        let pressed = app.pressed_control();
                         if before != (app.phase(), app.confirm_exit) {
                             full_redraw = true;
+                        }
+                        if previous_press != pressed && (!full_redraw || pressed.is_some()) {
+                            // Paint both edges even when a short tap arrives in one drain.
+                            let layout = Layout::new(frame.width(), frame.height());
+                            let region = match (previous_press, pressed, full_redraw) {
+                                (Some(control), None, false) | (None, Some(control), false) => {
+                                    Some(layout.button_rect(control))
+                                }
+                                _ => None,
+                            };
+                            present(display, renderer, frame, app, region)?;
                         }
                         if let Some(action) = action {
                             if matches!(action, UiAction::Exit { .. }) && worker_done {
@@ -316,7 +329,7 @@ mod platform {
                     }
                 }
             }
-            let before_tick = app.phase();
+            let before_tick = (app.phase(), app.pressed_control());
             if let Some(action) = app.tick(Instant::now()) {
                 if matches!(action, UiAction::Exit { .. }) && worker_done {
                     return worker_error.map_or(Ok(()), Err);
@@ -325,7 +338,7 @@ mod platform {
                     io::Error::new(io::ErrorKind::BrokenPipe, "receiver worker closed")
                 })?;
             }
-            if app.phase() != before_tick {
+            if (app.phase(), app.pressed_control()) != before_tick {
                 full_redraw = true;
             }
 

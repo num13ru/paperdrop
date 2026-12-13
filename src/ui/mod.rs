@@ -10,7 +10,7 @@ use std::time::Instant;
 use kindle_ui::display::Rect;
 
 use crate::app::{
-    App, AppEvent, CompletedTransfer, IncomingTransfer, Layout, OfferedFile, Phase,
+    App, AppEvent, CompletedTransfer, Control, IncomingTransfer, Layout, OfferedFile, Phase,
     TransferProgress, format_bytes,
 };
 use canvas::{BLACK, Canvas, WHITE};
@@ -83,7 +83,7 @@ impl Renderer {
         )?;
 
         if app.confirm_exit {
-            self.exit_confirmation(canvas, layout, content, heading_size, body_size)?;
+            self.exit_confirmation(canvas, app, layout, content, heading_size, body_size)?;
         } else {
             match app.phase() {
                 Phase::Starting => self.message_screen(
@@ -168,7 +168,13 @@ impl Renderer {
         }
 
         if app.phase() != Phase::Exited {
-            self.button(canvas, layout.exit, "EXIT", false, body_size)?;
+            self.button(
+                canvas,
+                layout.button_rect(Control::Exit),
+                "EXIT",
+                app.pressed_control() == Some(Control::Exit),
+                body_size,
+            )?;
         }
         Ok(())
     }
@@ -308,24 +314,25 @@ impl Renderer {
                 2,
             )?;
         }
-        self.button(canvas, layout.decline, "DECLINE", false, body)?;
-        if incoming.acceptable {
-            self.button(canvas, layout.accept, "ACCEPT", true, body)?;
-        } else {
-            canvas.stroke_rect(layout.accept, 3, BLACK)?;
-            self.text.draw(
-                canvas,
-                "NOT SUPPORTED",
-                button_text_area(layout.accept, body),
-                body,
-                body + 8,
-                Font::Mono,
-                Align::Center,
-                1,
-                BLACK,
-            )?;
-        }
-        Ok(())
+        let pressed = app.pressed_control();
+        self.button(
+            canvas,
+            layout.button_rect(Control::Decline),
+            "DECLINE",
+            pressed == Some(Control::Decline),
+            body,
+        )?;
+        self.button(
+            canvas,
+            layout.button_rect(Control::Accept),
+            if incoming.acceptable {
+                "ACCEPT"
+            } else {
+                "NOT SUPPORTED"
+            },
+            incoming.acceptable && pressed == Some(Control::Accept),
+            body,
+        )
     }
 
     fn receiving(
@@ -481,6 +488,7 @@ impl Renderer {
     fn exit_confirmation(
         &mut self,
         canvas: &mut Canvas,
+        app: &App,
         layout: Layout,
         content: Rect,
         heading: u16,
@@ -497,16 +505,16 @@ impl Renderer {
         )?;
         self.button(
             canvas,
-            layout.continue_receiving,
+            layout.button_rect(Control::ContinueReceiving),
             "CONTINUE RECEIVING",
-            false,
+            app.pressed_control() == Some(Control::ContinueReceiving),
             body,
         )?;
         self.button(
             canvas,
-            layout.cancel_and_exit,
+            layout.button_rect(Control::CancelAndExit),
             "CANCEL TRANSFER & EXIT",
-            true,
+            app.pressed_control() == Some(Control::CancelAndExit),
             body,
         )
     }
@@ -590,10 +598,10 @@ impl Renderer {
         canvas: &mut Canvas,
         rect: Rect,
         label: &str,
-        filled: bool,
+        pressed: bool,
         size: u16,
     ) -> io::Result<()> {
-        if filled {
+        if pressed {
             canvas.fill_rect(rect, BLACK)?;
         } else {
             canvas.stroke_rect(rect, 3, BLACK)?;
@@ -607,7 +615,7 @@ impl Renderer {
             Font::Mono,
             Align::Center,
             1,
-            if filled { WHITE } else { BLACK },
+            if pressed { WHITE } else { BLACK },
         )
     }
 }
@@ -754,6 +762,58 @@ fn preview_apps(now: Instant) -> Vec<(&'static str, App)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kindle_ui::input::{Point, TouchEvent};
+
+    #[test]
+    fn buttons_fill_only_while_pressed_and_clear_on_release_or_cancel() {
+        let (width, height) = (1272, 1696);
+        let layout = Layout::new(width, height);
+        let mut renderer = Renderer::new().unwrap();
+        let mut rest = Canvas::new(width, height).unwrap();
+        let mut frame = Canvas::new(width, height).unwrap();
+        let corner = |rect: Rect| (rect.y as usize + 5) * usize::from(width) + rect.x as usize + 5;
+
+        for (name, mut app) in preview_apps(Instant::now()) {
+            let controls: &[Control] = match name {
+                "04-incoming" => &[Control::Accept, Control::Decline, Control::Exit],
+                "11-exit-confirmation" => &[
+                    Control::ContinueReceiving,
+                    Control::CancelAndExit,
+                    Control::Exit,
+                ],
+                _ => continue,
+            };
+            renderer.render(&app, &mut rest).unwrap();
+            for &control in controls {
+                let rect = layout.button_rect(control);
+                let point = Point {
+                    x: (rect.x + rect.width / 2) as u16,
+                    y: (rect.y + rect.height / 2) as u16,
+                };
+                assert_eq!(rest.pixels()[corner(rect)], WHITE, "{control:?} at rest");
+                for release in [
+                    TouchEvent::Release(Point { x: 0, y: 0 }),
+                    TouchEvent::Cancel,
+                ] {
+                    assert_eq!(
+                        app.handle_touch(TouchEvent::Press(point), width, height),
+                        None
+                    );
+                    renderer.render(&app, &mut frame).unwrap();
+                    assert_eq!(frame.pixels()[corner(rect)], BLACK, "{control:?} pressed");
+                    for &other in controls.iter().filter(|&&other| other != control) {
+                        assert_eq!(frame.pixels()[corner(layout.button_rect(other))], WHITE);
+                    }
+                    assert_eq!(app.handle_touch(release, width, height), None);
+                    renderer.render(&app, &mut frame).unwrap();
+                    assert!(
+                        frame.pixels() == rest.pixels(),
+                        "{control:?} remained pressed"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn idle_pulse_stays_inside_its_refresh_region_and_leaves_a_gap_above_text() {
