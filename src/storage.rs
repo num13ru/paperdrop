@@ -3,7 +3,9 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use owly_airdrop::proto::archive::extract::RelPath;
-use rustix::fs::{AtFlags, Mode, OFlags, RenameFlags, fstatvfs, openat, renameat_with, statat};
+use rustix::fs::{
+    AtFlags, Mode, OFlags, RenameFlags, fstatvfs, openat, renameat, renameat_with, statat,
+};
 use tempfile::TempDir;
 
 pub(crate) struct Staging {
@@ -88,17 +90,30 @@ impl Staging {
             return Err((0, invalid("upload has no complete file set")));
         }
         for (published, name) in self.complete.iter().enumerate() {
-            renameat_with(
-                &self.directory,
-                name.as_str(),
-                &self.destination,
-                name.as_str(),
-                RenameFlags::NOREPLACE,
-            )
-            .map_err(|error| (published, error.into()))?;
+            rename_noreplace(&self.directory, name, &self.destination)
+                .map_err(|error| (published, error))?;
         }
         Ok(self.complete.len())
     }
+}
+
+fn rename_noreplace(directory: &File, name: &str, destination: &File) -> io::Result<()> {
+    match renameat_with(directory, name, destination, name, RenameFlags::NOREPLACE) {
+        Ok(()) => Ok(()),
+        Err(rustix::io::Errno::INVAL) => checked_rename(directory, name, destination),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Kindle user storage rejects RENAME_NOREPLACE. Preserve the destination
+/// check before using the plain rename supported by that filesystem.
+fn checked_rename(directory: &File, name: &str, destination: &File) -> io::Result<()> {
+    match statat(destination, name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(_) => return Err(io::Error::from(io::ErrorKind::AlreadyExists)),
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
+    }
+    renameat(directory, name, destination, name).map_err(io::Error::from)
 }
 
 pub(crate) fn validate_name(name: &str) -> io::Result<()> {
@@ -169,5 +184,40 @@ mod tests {
         assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
         assert_eq!(std::fs::read(document).unwrap(), b"old");
         assert_eq!(destination.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn checked_fallback_publishes_a_new_file() {
+        let destination = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(staging.path().join("book.epub"), b"new").unwrap();
+        let directory = File::open(staging.path()).unwrap();
+        let destination_fd = File::open(destination.path()).unwrap();
+
+        checked_rename(&directory, "book.epub", &destination_fd).unwrap();
+
+        assert_eq!(
+            std::fs::read(destination.path().join("book.epub")).unwrap(),
+            b"new"
+        );
+    }
+
+    #[test]
+    fn checked_fallback_preserves_an_existing_file() {
+        let destination = tempfile::tempdir().unwrap();
+        let staging = tempfile::tempdir().unwrap();
+        std::fs::write(staging.path().join("book.epub"), b"new").unwrap();
+        std::fs::write(destination.path().join("book.epub"), b"old").unwrap();
+        let directory = File::open(staging.path()).unwrap();
+        let destination_fd = File::open(destination.path()).unwrap();
+
+        let error = checked_rename(&directory, "book.epub", &destination_fd).unwrap_err();
+
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read(destination.path().join("book.epub")).unwrap(),
+            b"old"
+        );
+        assert!(staging.path().join("book.epub").exists());
     }
 }
