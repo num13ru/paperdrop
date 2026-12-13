@@ -122,15 +122,24 @@ impl Session {
                         self.staging = Some(staging);
                         return Some(TransferEvent::Receiving);
                     }
-                    Err(error) => Err(error),
+                    Err(error) => Err(stage_error("staging", error)),
                 },
                 Event::CreateDir(_) => Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "directory uploads are unsupported",
                 )),
-                Event::CreateFile(path) => self.stage().and_then(|stage| stage.create(&path)),
-                Event::Data(bytes) => self.stage().and_then(|stage| stage.write(&bytes)),
-                Event::EndFile => self.stage().and_then(Staging::end_file),
+                Event::CreateFile(path) => self
+                    .stage()
+                    .and_then(|stage| stage.create(&path))
+                    .map_err(|error| stage_error("create", error)),
+                Event::Data(bytes) => self
+                    .stage()
+                    .and_then(|stage| stage.write(&bytes))
+                    .map_err(|error| stage_error("write", error)),
+                Event::EndFile => self
+                    .stage()
+                    .and_then(Staging::end_file)
+                    .map_err(|error| stage_error("end_file", error)),
                 Event::UploadComplete => {
                     let result = self
                         .staging
@@ -145,7 +154,10 @@ impl Session {
                     );
                     return Some(match result {
                         Ok(files) => TransferEvent::Completed { files },
-                        Err((published, error)) => TransferEvent::Failed { published, error },
+                        Err((published, error)) => TransferEvent::Failed {
+                            published,
+                            error: stage_error("publish", error),
+                        },
                     });
                 }
                 Event::UploadFailed(_) => {
@@ -180,6 +192,10 @@ impl Session {
             .as_mut()
             .ok_or_else(|| io::Error::other("no upload staging was opened"))
     }
+}
+
+fn stage_error(stage: &'static str, error: io::Error) -> io::Error {
+    io::Error::new(error.kind(), format!("{stage}: {error}"))
 }
 
 fn offer_allowed(offer: &Offer, limit: u64) -> bool {
@@ -273,7 +289,7 @@ pub async fn serve(config: &Config, interface: &str, seconds: u64) -> io::Result
                         let config = config.clone();
                         connections.spawn(async move {
                             if let Err(error) = connection(stream, acceptor, config, events.clone()).await {
-                                let _ = events.send(json!({"event":"connection_failed", "kind":error.kind().to_string()}));
+                                let _ = events.send(json!({"event":"connection_failed", "kind":error.kind().to_string(), "error":error.to_string()}));
                             }
                         });
                     }
@@ -412,7 +428,7 @@ async fn connection(
                 }
                 TransferEvent::Failed { published, error } => {
                     let _ = events.send(json!({"event":"transfer_failed", "published":published,
-                        "kind":error.kind().to_string()}));
+                        "kind":error.kind().to_string(), "error":error.to_string()}));
                     let _ = tls.shutdown().await;
                     return Err(error);
                 }
