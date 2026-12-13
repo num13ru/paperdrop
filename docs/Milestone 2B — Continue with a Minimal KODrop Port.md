@@ -133,3 +133,27 @@ Milestone 2B succeeds when the KODrop-derived radio backend works on PW6 firmwar
 The ultimate acceptance criterion is a real file received through native Apple AirDrop.
 
 Every investigation must directly contribute to that outcome.
+
+## Hardware Acceptance — 2026-12-13
+
+Target: Kindle Paperwhite PW6 `GN433X11518401E8`, firmware 5.17.1.0.4. The verified stock driver and firmware-matched RX/TX helpers remained unchanged throughout these tests.
+
+### Receive baseline
+
+`artifacts/hardware/run.lvt3ty.VQOaoF/report.log` records a complete 120-second native receive session without an Apple transfer. It exited normally after `lab_stop_requested`, reported 4,877 accepted helper writes with no TX errors, and left no PaperDrop radio resources or recovery requirement.
+
+### Initial Apple transfer and diagnosis
+
+- `artifacts/hardware/run.AElipo.pH46he/report.log`: a Mac discovered PaperDrop, its request was accepted, and upload began. Publication failed with `invalid input parameter`; no file was published. Final radio cleanup was successful. The sender result is preserved at `artifacts/hardware/milestone-2b/airdrop-sender-result.png`.
+- `artifacts/hardware/run.OsWqdt.H1NfSt/report.log`: stage-specific diagnostics localized the failure to `publish: Invalid argument (os error 22)`. Kindle user storage rejected the atomic `RENAME_NOREPLACE` operation with `EINVAL`.
+- `src/storage.rs` now retries only that error with a destination collision check followed by plain rename. Other rename errors remain unchanged. Tests cover successful fallback publication and preservation of an existing destination file.
+
+Host and Linux validation passed before the final attempt: Owly 80 tests, PaperDrop 10, integration 7, and radio 17 on macOS / 24 on Linux. Strict Clippy and the static ARMv7 ELF build also passed. The tested application SHA-256 was `c91a5aa777de471749290c90e1b1c6df487f40ea3e997fc09c0edfe04203b3b6`.
+
+### Successful Apple AirDrop
+
+`artifacts/hardware/run.yvELAs.4dRu9r/report.log` records a real Mac AirDrop request, upload, and `received` event with one file. The run exited 0. The downloaded `/documents/paperdrop-airdrop-fixture.txt` is 165 bytes and matches the source fixture exactly:
+
+`11fbc3434a6ec8df077ac035bffe2492e33445ac17fd854339168d435b7a4670`
+
+The received copy is preserved beside the report. The final doctor reports both helpers absent, `paperdrop0` and `radiotap0` absent, no session lock, and `recovery_required:false`. This satisfies the native Apple AirDrop file-integrity and radio-resource cleanup acceptance criteria.
