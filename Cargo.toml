@@ -12,6 +12,9 @@ members = ["radio", "kindle-ui"]
 owly-airdrop = { path = "vendor/owly-airdrop", features = ["mdns"] }
 owly-awdl = { git = "https://github.com/t4t5/owly.git", rev = "b611c3024924cf9fa20a048dfeaaafd3ce1e39c2", features = ["driver"] }
 paperdrop-radio = { path = "radio" }
+kindle-ui = { path = "kindle-ui" }
+cosmic-text = { version = "=0.19.0", default-features = false, features = ["std", "swash"] }
+unicode-script = "=0.5.9"
 rustix = { version = "1.1", features = ["fs", "process"] }
 libc = "0.2"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

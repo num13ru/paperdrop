@@ -8,7 +8,7 @@ use paperdrop::{radio, receiver};
 use serde_json::{Value, json};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "Usage: paperdrop [--config FILE] [--version|capabilities|doctor|receive]";
+const USAGE: &str = "Usage: paperdrop [--config FILE] [--version|capabilities|doctor|receive]\n       paperdrop preview [DIRECTORY]";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -33,6 +33,26 @@ async fn main() -> ExitCode {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("paperdrop radio recovery: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+    if args.first().is_some_and(|argument| argument == "preview") {
+        let directory = match args.as_slice() {
+            [_] => Path::new("artifacts/ui-preview"),
+            [_, directory] => Path::new(directory),
+            _ => {
+                eprintln!("{USAGE}");
+                return ExitCode::from(2);
+            }
+        };
+        return match paperdrop::ui::write_previews(directory) {
+            Ok(()) => {
+                println!("{}", directory.display());
+                ExitCode::SUCCESS
+            }
+            Err(error) => {
+                eprintln!("paperdrop preview: {error}");
                 ExitCode::FAILURE
             }
         };
