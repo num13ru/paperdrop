@@ -505,11 +505,12 @@ fn open_socket(stop: &AtomicBool) -> io::Result<Socket> {
 pub struct ChannelHolder {
     stop: Arc<AtomicBool>,
     failure: Arc<Mutex<Option<String>>>,
+    deadline: Arc<Mutex<Instant>>,
     thread: Option<thread::JoinHandle<()>>,
     ready: Option<mpsc::Receiver<io::Result<()>>>,
 }
 impl ChannelHolder {
-    pub fn start(seconds: u64) -> io::Result<Self> {
+    pub fn start(seconds: u64, renewable: bool) -> io::Result<Self> {
         if !(1..=315).contains(&seconds) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -521,10 +522,13 @@ impl ChannelHolder {
         let (ready_tx, ready_rx) = mpsc::channel();
         let worker_stop = stop.clone();
         let worker_failure = failure.clone();
+        let deadline = Arc::new(Mutex::new(Instant::now() + Duration::from_secs(seconds)));
+        let worker_deadline = deadline.clone();
+        let maximum = (!renewable).then_some(MAX_REQUESTS.min(seconds.div_ceil(5) as usize + 1));
         let thread = thread::Builder::new()
             .name("paperdrop-roc".into())
             .spawn(move || {
-                let result = run(seconds, &worker_stop, ready_tx);
+                let result = run(&worker_deadline, maximum, &worker_stop, ready_tx);
                 if let Err(error) = result {
                     *worker_failure.lock().unwrap() = Some(error.to_string());
                 }
@@ -532,6 +536,7 @@ impl ChannelHolder {
         Ok(Self {
             stop,
             failure,
+            deadline,
             thread: Some(thread),
             ready: Some(ready_rx),
         })
@@ -556,6 +561,17 @@ impl ChannelHolder {
             None => Ok(()),
         }
     }
+    pub(crate) fn renew(&self, duration: Duration) -> io::Result<()> {
+        self.check()?;
+        let mut deadline = self.deadline.lock().unwrap();
+        let now = Instant::now();
+        if now >= *deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "ROC lease expired"));
+        }
+        *deadline = now + duration;
+        Ok(())
+    }
+
     pub fn stop(mut self) -> io::Result<()> {
         self.stop.store(true, Ordering::Relaxed);
         if let Some(thread) = self.thread.take() {
@@ -575,24 +591,42 @@ impl Drop for ChannelHolder {
     }
 }
 
-fn run(seconds: u64, stop: &AtomicBool, ready: mpsc::Sender<io::Result<()>>) -> io::Result<()> {
+fn run(
+    deadline: &Mutex<Instant>,
+    maximum: Option<usize>,
+    stop: &AtomicBool,
+    ready: mpsc::Sender<io::Result<()>>,
+) -> io::Result<()> {
     let socket = open_socket(stop)?;
-    let began = Instant::now();
-    let deadline = began + Duration::from_secs(seconds);
-    let maximum = MAX_REQUESTS.min(seconds.div_ceil(5) as usize + 1);
     let mut requests = 0;
     let mut active: Option<Active> = None;
     let mut ready_sent = false;
     let result = (|| {
-        while Instant::now() < deadline && !stop.load(Ordering::Relaxed) {
+        while !stop.load(Ordering::Relaxed) {
+            let remaining = deadline
+                .lock()
+                .unwrap()
+                .saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                if maximum.is_none() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "ROC lease expired"));
+                }
+                break;
+            }
             if active.is_none() {
-                let remaining = deadline.saturating_duration_since(Instant::now());
                 let milliseconds = remaining.as_millis().min(5000) as u32;
-                if milliseconds < 10 || requests >= maximum {
+                if maximum.is_some_and(|maximum| milliseconds < 10 || requests >= maximum) {
                     break;
                 }
+                if milliseconds < 10 {
+                    thread::sleep(remaining);
+                    continue;
+                }
                 requests += 1;
-                let sequence = 100 + requests as u32;
+                let sequence = u32::try_from(requests)
+                    .ok()
+                    .and_then(|requests| requests.checked_add(100))
+                    .ok_or_else(|| io::Error::other("ROC sequence exhausted"))?;
                 let mut attrs = attribute(IFINDEX, &socket.ifindex.to_le_bytes());
                 attrs.extend_from_slice(&attribute(FREQUENCY, &FREQUENCY_MHZ.to_le_bytes()));
                 attrs.extend_from_slice(&attribute(DURATION, &milliseconds.to_le_bytes()));

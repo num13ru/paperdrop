@@ -251,13 +251,24 @@ pub async fn start_pw6(
         })?;
     let (stop, stopped) = oneshot::channel();
     let (ready, readiness) = oneshot::channel();
-    let seconds = config.receive_seconds + 5;
+    let renewable = native.is_some_and(NativeSession::is_interactive);
+    let (seconds, budget) = if renewable {
+        (
+            paperdrop_radio::session::INTERACTIVE_LEASE_SECONDS,
+            paperdrop_radio::session::INTERACTIVE_TX_BUDGET as usize,
+        )
+    } else {
+        (
+            config.receive_seconds + 5,
+            10_752 + config.receive_seconds as usize * 128,
+        )
+    };
     let task = tokio::spawn(linux_lab::run(linux_lab::Options {
         source,
         channel: 44,
         seconds,
-        until_stopped: false,
-        budget: 10_752 + config.receive_seconds as usize * 128,
+        until_stopped: renewable,
+        budget,
         wait_ack: false,
         tx_only: false,
         rx_check: false,
@@ -276,10 +287,20 @@ pub async fn start_pw6(
     };
     match tokio::time::timeout(std::time::Duration::from_secs(10), readiness).await {
         Ok(Ok(())) => Ok(session),
-        _ => {
+        Ok(Err(_)) => {
             let detail = match session.wait().await {
                 Ok(()) => "radio stopped before becoming ready".into(),
                 Err(error) => error.to_string(),
+            };
+            Err(Blocked {
+                reason: Unavailable::UnverifiedOperation,
+                detail,
+            })
+        }
+        Err(_) => {
+            let detail = match session.stop().await {
+                Ok(()) => "radio did not become ready in ten seconds".into(),
+                Err(error) => format!("radio did not become ready in ten seconds: {error}"),
             };
             Err(Blocked {
                 reason: Unavailable::UnverifiedOperation,

@@ -7,7 +7,7 @@ use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use owly_awdl::MacAddr;
@@ -19,6 +19,10 @@ const LOCK: &str = "/dev/shm/paperdrop/session-lock";
 const RECOVERY: &str = "/mnt/us/paperdrop/recovery.required";
 const RX_MODULE: &str = "kodrop_rx_probe.ko";
 const TX_MODULE: &str = "kodrop_tx_probe.ko";
+pub const INTERACTIVE_LEASE_SECONDS: u64 = 30;
+pub const INTERACTIVE_TX_BUDGET: u32 = 8192;
+const INTERACTIVE_RX_BUDGET: u32 = 131_072;
+const LEASE_RENEW_INTERVAL: Duration = Duration::from_secs(10);
 const DRIVER: &str = "/lib/modules/5.15.41-lab126/extra/wlan_drv_gen4m.ko";
 const DRIVER_SHA256: &str = "bf1fac240009ac90057377642331791079f07dee0ef48844bdae5766cb9044eb";
 const RX_SHA256: &str = "ab4ce79ee6d5a000dbe4098a6064eeb6a66f594cc6aac2caf6121373856cbc5c";
@@ -130,6 +134,7 @@ pub struct NativeSession {
     snapshot: Snapshot,
     tun: Option<Tun>,
     channel: Option<ChannelHolder>,
+    renew_at: Option<Instant>,
     watchdog: Option<Child>,
     cleaned: bool,
 }
@@ -143,6 +148,14 @@ impl NativeSession {
                 "receive window must be 1..=300 seconds",
             ));
         }
+        Self::prepare_inner(seconds, false)
+    }
+
+    pub fn prepare_interactive() -> io::Result<Self> {
+        Self::prepare_inner(INTERACTIVE_LEASE_SECONDS, true)
+    }
+
+    fn prepare_inner(seconds: u64, renewable: bool) -> io::Result<Self> {
         require_root()?;
         if Path::new(RECOVERY).exists() {
             return Err(io::Error::new(
@@ -178,16 +191,17 @@ impl NativeSession {
             snapshot,
             tun: None,
             channel: None,
+            renew_at: renewable.then(Instant::now),
             watchdog: None,
             cleaned: false,
         };
         session.save()?;
         session.spawn_watchdog()?;
-        session.setup(seconds)?;
+        session.setup(seconds, renewable)?;
         Ok(session)
     }
 
-    fn setup(&mut self, seconds: u64) -> io::Result<()> {
+    fn setup(&mut self, seconds: u64, renewable: bool) -> io::Result<()> {
         self.snapshot.power = Some(property("com.lab126.powerd", "preventScreenSaver")?);
         self.snapshot.power_saved = true;
         self.snapshot.wifi_cmd = Some(property("com.lab126.cmd", "wirelessEnable")?);
@@ -270,6 +284,21 @@ impl NativeSession {
         self.save()?;
         let rx_module = module_path(RX_MODULE)?;
         let tx_module = module_path(TX_MODULE)?;
+        let (lease_seconds, rx_budget, tx_budget, allow_renew) = if renewable {
+            (
+                INTERACTIVE_LEASE_SECONDS,
+                u64::from(INTERACTIVE_RX_BUDGET),
+                u64::from(INTERACTIVE_TX_BUDGET),
+                "allow_renew=1",
+            )
+        } else {
+            (
+                seconds + 10,
+                (65_536 + seconds * 1024).min(262_144),
+                10_752 + seconds * 128,
+                "allow_renew=0",
+            )
+        };
         run(
             "insmod",
             &[
@@ -278,9 +307,9 @@ impl NativeSession {
                     .ok_or_else(|| invalid("invalid RX module path"))?,
                 "enable_capture=1",
                 "export_actions=1",
-                &format!("capture_seconds={}", seconds + 10),
-                &format!("max_inspections={}", (65_536 + seconds * 1024).min(262_144)),
-                "allow_renew=0",
+                &format!("capture_seconds={lease_seconds}"),
+                &format!("max_inspections={rx_budget}"),
+                allow_renew,
             ],
         )?;
         self.snapshot.tx_may_be_loaded = true;
@@ -295,15 +324,15 @@ impl NativeSession {
                 "direct_msdu=1",
                 "force_ofdm12=1",
                 "wait_ack=0",
-                &format!("tx_budget={}", 10_752 + seconds * 128),
-                &format!("tx_lifetime_ms={}", (seconds + 10) * 1000),
+                &format!("tx_budget={tx_budget}"),
+                &format!("tx_lifetime_ms={}", lease_seconds * 1000),
                 "tx_rate=100",
                 &format!("tx_address=0x{tx_address}"),
-                "allow_renew=0",
+                allow_renew,
             ],
         )?;
         self.guard()?;
-        let mut channel = ChannelHolder::start(seconds + 10)?;
+        let mut channel = ChannelHolder::start(lease_seconds, renewable)?;
         channel.wait_ready()?;
         self.channel = Some(channel);
         Ok(())
@@ -348,6 +377,44 @@ impl NativeSession {
             .stderr(Stdio::null())
             .spawn()?;
         self.watchdog = Some(child);
+        Ok(())
+    }
+
+    pub fn is_interactive(&self) -> bool {
+        self.renew_at.is_some()
+    }
+
+    pub fn maintain_interactive(&mut self) -> io::Result<()> {
+        self.check()?;
+        let now = Instant::now();
+        if self.renew_at.is_none_or(|deadline| now < deadline) {
+            return Ok(());
+        }
+        let uptime_seconds = uptime()?;
+        if uptime_seconds >= self.snapshot.deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "radio watchdog expired",
+            ));
+        }
+        let milliseconds = INTERACTIVE_LEASE_SECONDS as u32 * 1000;
+        crate::linux_lab::renew_helper(
+            "/dev/kodrop_rx_probe",
+            milliseconds,
+            INTERACTIVE_RX_BUDGET,
+        )?;
+        crate::linux_lab::renew_helper(
+            "/dev/kodrop_tx_probe",
+            milliseconds,
+            INTERACTIVE_TX_BUDGET,
+        )?;
+        self.channel
+            .as_ref()
+            .ok_or_else(|| io::Error::other("native session has no channel holder"))?
+            .renew(Duration::from_secs(INTERACTIVE_LEASE_SECONDS))?;
+        self.snapshot.deadline = uptime_seconds + INTERACTIVE_LEASE_SECONDS;
+        self.save()?;
+        self.renew_at = Some(now + LEASE_RENEW_INTERVAL);
         Ok(())
     }
 

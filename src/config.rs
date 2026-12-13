@@ -11,8 +11,10 @@ pub struct Config {
     pub max_transfer_bytes: u64,
     /// Native radio setup is opt-in and must never run from status commands.
     pub native_radio_enabled: bool,
-    /// Public receive window; internal transport leases include setup margin.
+    /// Fixed window for the diagnostic receiver.
     pub receive_seconds: u64,
+    /// Time available for discovery and prompts in the interactive app.
+    pub app_idle_seconds: u64,
 }
 
 impl Default for Config {
@@ -23,6 +25,7 @@ impl Default for Config {
             max_transfer_bytes: 256 * 1024 * 1024,
             native_radio_enabled: false,
             receive_seconds: 120,
+            app_idle_seconds: 900,
         }
     }
 }
@@ -56,6 +59,12 @@ impl Config {
                 "receive_seconds must be in 1..=300",
             ));
         }
+        if !(1..=900).contains(&self.app_idle_seconds) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "app_idle_seconds must be in 1..=900",
+            ));
+        }
         if !self.destination.is_absolute() || self.max_transfer_bytes == 0 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -71,10 +80,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn old_configuration_uses_the_default_interactive_window() {
+        let config: Config = serde_json::from_str(r#"{"receive_seconds":120}"#).unwrap();
+        assert_eq!(config.app_idle_seconds, 900);
+        assert!(config.validate().is_ok());
+        for seconds in [0, 901, u64::MAX] {
+            let config = Config {
+                app_idle_seconds: seconds,
+                ..Config::default()
+            };
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
     fn native_radio_is_disabled_and_sessions_are_finite_by_default() {
         let config = Config::default();
         assert!(!config.native_radio_enabled);
         assert_eq!(config.receive_seconds, 120);
+        assert_eq!(config.app_idle_seconds, 900);
         config.validate().unwrap();
     }
 

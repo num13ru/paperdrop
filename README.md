@@ -19,9 +19,9 @@ Run `nix develop -c sh scripts/build.sh` to build and verify the static ARMv7 re
 | `paperdrop --config FILE app` | Run the full-screen touch application with explicit acceptance |
 | `paperdrop preview [DIRECTORY]` | Render all application states to PGM files without opening radio or Kindle devices |
 
-The native application opens `/dev/fb0` and exclusively grabs the one direct Type-B touchscreen. The UI thread owns display and touch; a separate worker owns radio, receiver, and filesystem operations. EXIT stops the receiver before transport and native-radio cleanup. The existing `NativeSession` retains its independent watchdog and restores sleep and Wi-Fi state.
+The native application opens `/dev/fb0` and exclusively grabs the direct Type-B touchscreen. The UI thread owns display and touch. A separate worker owns the radio, receiver, and filesystem operations. EXIT stops the receiver before transport and native-radio cleanup.
 
-The bundled configuration enables a finite 120-second native receive window:
+The app allows 15 minutes of discovery and prompt time by default. Accepting a transfer pauses the idle countdown through upload and finalization. After completion, cancellation, or failure, the app resumes the remaining idle time. The interactive worker renews short radio leases while healthy, and the independent watchdog can restore Wi-Fi and sleep settings after it stops. The diagnostic `receive` command uses its fixed 120-second window. Existing configurations inherit `app_idle_seconds` from the default.
 
 ```json
 {
@@ -29,7 +29,8 @@ The bundled configuration enables a finite 120-second native receive window:
   "destination": "/mnt/us/documents",
   "max_transfer_bytes": 268435456,
   "native_radio_enabled": true,
-  "receive_seconds": 120
+  "receive_seconds": 120,
+  "app_idle_seconds": 900
 }
 ```
 

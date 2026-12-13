@@ -338,8 +338,34 @@ const RATE_WINDOW: Duration = Duration::from_secs(30);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum TransferStage {
     Prompt,
+    Accepted,
     Receiving,
     Finalizing,
+}
+
+struct ReceiveWindow {
+    deadline: Option<tokio::time::Instant>,
+    remaining: Duration,
+}
+
+impl ReceiveWindow {
+    fn new(now: tokio::time::Instant, duration: Duration) -> Self {
+        Self {
+            deadline: Some(now + duration),
+            remaining: duration,
+        }
+    }
+
+    fn set_paused(&mut self, now: tokio::time::Instant, paused: bool) {
+        match (self.deadline, paused) {
+            (Some(deadline), true) => {
+                self.remaining = deadline.saturating_duration_since(now);
+                self.deadline = None;
+            }
+            (None, false) => self.deadline = Some(now + self.remaining),
+            _ => {}
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -506,15 +532,20 @@ async fn serve_inner(
     let (events, mut event_rx) = mpsc::unbounded_channel();
     let mut controls = std::collections::HashMap::new();
     let mut connections = JoinSet::new();
-    let mut active = None;
+    let mut active: Option<ActiveTransfer> = None;
     let mut stopping = false;
     let mut next_id = 1_u64;
-    let deadline = tokio::time::sleep(Duration::from_secs(seconds));
-    tokio::pin!(deadline);
+    let mut window = ReceiveWindow::new(tokio::time::Instant::now(), Duration::from_secs(seconds));
     let mut result = Ok(());
     loop {
+        let deadline = window.deadline;
         tokio::select! {
-            _ = &mut deadline => break,
+            _ = async {
+                match deadline {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending().await,
+                }
+            } => break,
             signal = tokio::signal::ctrl_c() => {
                 if let Err(error) = signal {
                     result = Err(error);
@@ -530,11 +561,17 @@ async fn serve_inner(
             action = next_action(&mut mode) => {
                 match action {
                     Some(UiAction::Accept(id) | UiAction::Decline(id)) => {
+                        if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
+                            break;
+                        }
                         let accept = matches!(action, Some(UiAction::Accept(_)));
-                        if active.is_some_and(|active: ActiveTransfer| {
+                        if let Some(active) = active.as_mut().filter(|active| {
                             active.id == id && active.stage == TransferStage::Prompt
-                        }) && let Some(control) = controls.get(&id) {
-                            let _ = control.send(ConnectionCommand::Answer(accept, None));
+                        }) && let Some(control) = controls.get(&id)
+                            && control.send(ConnectionCommand::Answer(accept, None)).is_ok()
+                            && accept
+                        {
+                            active.stage = TransferStage::Accepted;
                         }
                     }
                     Some(UiAction::Exit { .. }) | None => {
@@ -617,6 +654,10 @@ async fn serve_inner(
                 }
             },
         }
+        window.set_paused(
+            tokio::time::Instant::now(),
+            stopping || active.is_some_and(|active| active.stage != TransferStage::Prompt),
+        );
     }
     drop(events);
     if matches!(mode, ServerMode::Automatic) {
@@ -773,7 +814,9 @@ async fn begin_controlled_shutdown(
     let (acknowledged, acknowledgement) = tokio::sync::oneshot::channel();
     let command = match active.stage {
         TransferStage::Prompt => ConnectionCommand::Answer(false, Some(acknowledged)),
-        TransferStage::Receiving => ConnectionCommand::Cancel(Some(acknowledged)),
+        TransferStage::Accepted | TransferStage::Receiving => {
+            ConnectionCommand::Cancel(Some(acknowledged))
+        }
         TransferStage::Finalizing => unreachable!(),
     };
     if control.send(command).is_err() {
@@ -1098,6 +1141,32 @@ mod tcp_tests {
     use owly_airdrop::driver::tls;
     use owly_airdrop::proto::archive::compress::Compressor;
     use owly_airdrop::proto::sender::{self, ask_request, upload_head};
+
+    #[test]
+    fn idle_window_retains_its_remaining_time_across_transfers() {
+        let start = tokio::time::Instant::now();
+        let mut window = ReceiveWindow::new(start, Duration::from_secs(900));
+        window.set_paused(start + Duration::from_secs(870), true);
+        assert_eq!(window.deadline, None);
+        window.set_paused(start + Duration::from_secs(920), true);
+        assert_eq!(window.deadline, None);
+
+        window.set_paused(start + Duration::from_secs(990), false);
+        assert_eq!(window.deadline, Some(start + Duration::from_secs(1020)));
+        window.set_paused(start + Duration::from_secs(1000), true);
+        window.set_paused(start + Duration::from_secs(1100), false);
+        assert_eq!(window.deadline, Some(start + Duration::from_secs(1120)));
+    }
+
+    #[test]
+    fn pausing_an_expired_window_does_not_restore_idle_time() {
+        let start = tokio::time::Instant::now();
+        let mut window = ReceiveWindow::new(start, Duration::from_secs(10));
+        window.set_paused(start + Duration::from_secs(11), true);
+        let finished = start + Duration::from_secs(600);
+        window.set_paused(finished, false);
+        assert_eq!(window.deadline, Some(finished));
+    }
 
     async fn response(stream: &mut (impl AsyncReadExt + Unpin)) -> io::Result<Vec<u8>> {
         let mut received = Vec::new();

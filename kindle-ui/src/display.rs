@@ -383,6 +383,34 @@ mod native {
             self.refresh(region, waveform)
         }
 
+        /// Compare the visible page with the last rendered Gray8 canvas.
+        pub fn visible_matches(&self, pixels: &[u8], stride: usize) -> Result<bool> {
+            let width = usize::from(self.info.width);
+            let height = usize::from(self.info.height);
+            ensure!(
+                stride >= width
+                    && stride
+                        .checked_mul(height)
+                        .is_some_and(|required| pixels.len() >= required),
+                "invalid canvas size for framebuffer comparison"
+            );
+            let xoffset = usize::try_from(self.geometry.xoffset)?;
+            let yoffset = usize::try_from(self.geometry.yoffset)?;
+            for (row, source) in pixels.chunks_exact(stride).take(height).enumerate() {
+                let offset = (yoffset + row) * self.info.line_length + xoffset;
+                for (column, &expected) in source[..width].iter().enumerate() {
+                    // SAFETY: Display::open validated the visible page against the full mapping.
+                    let actual = unsafe {
+                        std::ptr::read_volatile(self.address.as_ptr().add(offset + column))
+                    };
+                    if actual != expected {
+                        return Ok(false);
+                    }
+                }
+            }
+            Ok(true)
+        }
+
         pub fn refresh(&mut self, region: Rect, waveform: Waveform) -> Result<()> {
             region.validate(u32::from(self.info.width), u32::from(self.info.height))?;
             let marker = self.next_marker;
@@ -713,6 +741,25 @@ mod native {
             let actual =
                 unsafe { std::slice::from_raw_parts(display.address.as_ptr(), mapping_len) };
             assert_eq!(actual, expected);
+
+            display
+                .write_region(
+                    &canvas,
+                    7,
+                    Rect {
+                        x: 0,
+                        y: 0,
+                        width: 5,
+                        height: 4,
+                    },
+                )
+                .unwrap();
+            assert!(display.visible_matches(&canvas, 7).unwrap());
+            display.write_raw(38, &[255]).unwrap();
+            assert!(display.visible_matches(&canvas, 7).unwrap());
+            display.write_raw(33, &[255]).unwrap();
+            assert!(!display.visible_matches(&canvas, 7).unwrap());
+            assert!(display.visible_matches(&canvas, 4).is_err());
         }
 
         #[test]

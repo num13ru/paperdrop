@@ -48,6 +48,10 @@ pub fn validate_helper_lifetime(lifetime_ms: u64, seconds: u64) -> io::Result<()
 /// Continuous operation is authorized only by a live, explicitly renewable
 /// native epoch. Cumulative counts never act as a session-wide TX ceiling.
 pub fn validate_renewable_status(status: &str, minimum_budget: u64) -> io::Result<()> {
+    renewable_epoch(status, minimum_budget).map(|_| ())
+}
+
+pub(crate) fn renewable_epoch(status: &str, minimum_budget: u64) -> io::Result<u32> {
     let field = |key: &str| -> io::Result<u64> {
         let prefix = format!("{key}=");
         let mut values = status
@@ -69,8 +73,9 @@ pub fn validate_renewable_status(status: &str, minimum_budget: u64) -> io::Resul
             .parse()
             .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid epoch field"))
     };
+    let epoch = field("lease_epoch")?;
     if field("allow_renew")? != 1
-        || field("lease_epoch")? >= u32::MAX as u64
+        || epoch >= u64::from(u32::MAX)
         || !(1..=30_000).contains(&field("lease_remaining_ms")?)
         || field("epoch_budget")? < minimum_budget
         || field("epoch_used")? >= field("epoch_budget")?
@@ -80,7 +85,17 @@ pub fn validate_renewable_status(status: &str, minimum_budget: u64) -> io::Resul
             "continuous operation requires a live renewable30-second helper epoch",
         ));
     }
-    Ok(())
+    Ok(epoch as u32)
+}
+
+#[cfg(any(target_os = "linux", test))]
+pub(crate) fn renewal_record(milliseconds: u32, budget: u32, epoch: u32) -> [u8; 16] {
+    let mut record = [0; 16];
+    record[..4].copy_from_slice(b"KRL1");
+    record[4..8].copy_from_slice(&milliseconds.to_le_bytes());
+    record[8..12].copy_from_slice(&budget.to_le_bytes());
+    record[12..].copy_from_slice(&epoch.to_le_bytes());
+    record
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -401,6 +416,17 @@ mod retry_tests {
             assert!(validate_renewable_status(&bad, 8192).is_err(), "{bad}");
         }
         assert!(validate_renewable_status("allow_renew=1", 8192).is_err());
+    }
+
+    #[test]
+    fn renewal_record_uses_the_validated_epoch_and_little_endian_fields() {
+        let status =
+            "allow_renew=1 lease_epoch=258 lease_remaining_ms=29000 epoch_budget=8192 epoch_used=7";
+        let epoch = renewable_epoch(status, 8192).unwrap();
+        assert_eq!(
+            &renewal_record(30_000, 8192, epoch),
+            b"KRL1\x30\x75\0\0\0\x20\0\0\x02\x01\0\0"
+        );
     }
     impl io::Write for RateLimited {
         fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {

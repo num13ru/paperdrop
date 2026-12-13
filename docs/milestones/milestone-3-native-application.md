@@ -13,8 +13,8 @@
 - Progress counts uncompressed bytes only after successful staging writes. Offered uncompressed sizes determine the expected total; unknown totals use an indeterminate display.
 - Finalizing is distinct from publication completion. EXIT during reception requests bounded cancellation, while EXIT during finalization waits for the publication boundary rather than aborting it.
 - A separate Tokio worker owns native preparation, radio, receiver, and filesystem operations. The calling thread exclusively owns display and touch. Eventfd wakes the UI after channel publication.
-- State transitions use full GC16 updates. Idle animation and coalesced progress use bounded partial DU regions; progress redraws are limited to approximately 3.3 Hz.
-- Existing `NativeSession` sleep inhibition, watchdog, recovery marker, and cleanup remain the sole power/radio mechanism. SIGINT/SIGTERM become EXIT requests. Kindle power observation can initiate shutdown and leave display restoration to firmware for an explicit transition.
+- State transitions use full GC16 updates. Idle animation and coalesced progress use bounded partial DU regions. While PaperDrop owns the display, it compares the visible Gray8 framebuffer to its last frame once per second and reasserts the full UI if another writer changed it. PaperPad's earlier shelf issue was resolved with X11 window clipping. The PaperDrop check covers stock UI writes visible in its framebuffer mapping. [PaperPad hardware evidence](https://github.com/num13ru/paperpad/blob/6e19eab8c21615f1aa2b792f81ab39aaf663b312/docs/archive/mxcfb-device-evidence.md#backgroundless-inputoutput-occlusion-trial-2026-11-13)
+- The interactive receiver pauses its 15-minute default idle countdown from acceptance through finalization. `NativeSession` renews 30-second RX, TX, and channel leases while the receiver worker is healthy and updates the independent recovery deadline after successful renewal. SIGINT/SIGTERM become EXIT requests. Kindle power observation can initiate shutdown and hand the display back to firmware.
 - KUAL includes **Launch PaperDrop** alongside diagnostics, timed receive, recovery, and status.
 
 ## Offline evidence

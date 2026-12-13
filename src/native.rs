@@ -26,6 +26,7 @@ mod platform {
     const IDLE_FRAME: Duration = Duration::from_secs(1);
     const PROGRESS_FRAME: Duration = Duration::from_millis(500);
     const PROGRESS_REFRESH: Duration = Duration::from_millis(300);
+    const DISPLAY_CHECK: Duration = Duration::from_secs(1);
 
     #[derive(Clone)]
     struct EventPublisher {
@@ -167,6 +168,7 @@ mod platform {
             .unwrap_or_else(Instant::now);
         let mut worker_done = false;
         let mut worker_error = None;
+        let mut next_display_check = Instant::now() + DISPLAY_CHECK;
         loop {
             let now = Instant::now();
             let mut deadline = app.next_deadline();
@@ -178,6 +180,9 @@ mod platform {
             }
             if progress_dirty {
                 deadline = earliest(deadline, last_progress + PROGRESS_REFRESH);
+            }
+            if !*leave_for_firmware {
+                deadline = earliest(deadline, next_display_check);
             }
             let ready = wait.wait(deadline, power.as_ref().map(PowerMonitor::fd))?;
             if ready.power.is_some() {
@@ -286,6 +291,17 @@ mod platform {
                 full_redraw = true;
             }
 
+            if *leave_for_firmware {
+                full_redraw = false;
+                progress_dirty = false;
+                continue;
+            }
+            if Instant::now() >= next_display_check {
+                full_redraw |= !display
+                    .visible_matches(frame.pixels(), frame.stride())
+                    .map_err(io::Error::other)?;
+                next_display_check = Instant::now() + DISPLAY_CHECK;
+            }
             if full_redraw {
                 present(display, renderer, frame, app, None)?;
                 full_redraw = false;
@@ -361,7 +377,10 @@ mod platform {
     ) -> io::Result<()> {
         publisher.send(AppEvent::RadioPreparing);
         forward_signals(action_sender);
-        let native = radio::prepare_native(&config)?;
+        let mut native = config
+            .native_radio_enabled
+            .then(radio::NativeSession::prepare_interactive)
+            .transpose()?;
         let result = match radio::start_pw6(&config, native.as_ref()).await {
             Err(blocked) => Err(io::Error::other(format!(
                 "native radio unavailable ({:?}): {}",
@@ -379,15 +398,15 @@ mod platform {
                     result = receiver::serve_controlled(
                         &config,
                         "paperdrop0",
-                        config.receive_seconds,
+                        config.app_idle_seconds,
                         actions,
                         receiver_events,
                     ) => result,
                     result = transport.wait() => result,
                     result = async {
                         loop {
-                            if let Some(native) = &native {
-                                native.check()?;
+                            if let Some(native) = &mut native {
+                                native.maintain_interactive()?;
                             }
                             tokio::time::sleep(Duration::from_secs(1)).await;
                         }

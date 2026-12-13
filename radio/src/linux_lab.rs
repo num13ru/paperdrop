@@ -205,6 +205,20 @@ fn config(options: &Options) -> Config {
     config
 }
 
+pub(crate) fn renew_helper(path: &str, milliseconds: u32, budget: u32) -> io::Result<()> {
+    let mut status = String::new();
+    open_probe(path, false)?.read_to_string(&mut status)?;
+    let epoch = crate::lab_wire::renewable_epoch(&status, budget.into())?;
+    let record = crate::lab_wire::renewal_record(milliseconds, budget, epoch);
+    if open_probe(path, true)?.write(&record)? != record.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "short radio lease write",
+        ));
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct TxStats {
     pub queued: u64,
