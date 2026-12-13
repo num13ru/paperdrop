@@ -187,7 +187,7 @@ mod platform {
             if app.phase() == Phase::Discoverable {
                 deadline = earliest(deadline, last_idle_frame + IDLE_FRAME);
             }
-            if app.phase() == Phase::Receiving && app.progress.expected_bytes.is_none() {
+            if app.has_indeterminate_progress() {
                 deadline = earliest(deadline, now + PROGRESS_FRAME);
             }
             if progress_dirty {
@@ -242,11 +242,11 @@ mod platform {
             if !*leave_for_firmware && ready.input.any() {
                 if ready.input.readable {
                     for input in touch.drain()? {
-                        let before = (app.phase(), app.confirm_exit);
+                        let before = (app.phase(), app.is_confirming_exit());
                         let previous_press = app.pressed_control();
                         let action = app.handle_touch(input, frame.width(), frame.height());
                         let pressed = app.pressed_control();
-                        if before != (app.phase(), app.confirm_exit) {
+                        if before != (app.phase(), app.is_confirming_exit()) {
                             full_redraw = true;
                         }
                         if previous_press != pressed && (!full_redraw || pressed.is_some()) {
@@ -294,9 +294,7 @@ mod platform {
                                 worker_error = Some(io::Error::other(message.clone()));
                             }
                             let file_changed = match &event {
-                                AppEvent::Progress(progress) => {
-                                    progress.file_index != app.progress.file_index
-                                }
+                                AppEvent::Progress(progress) => app.progress_file_changed(progress),
                                 _ => false,
                             };
                             let is_progress = matches!(event, AppEvent::Progress(_));

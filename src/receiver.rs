@@ -545,7 +545,7 @@ async fn serve_inner(
 ) -> io::Result<()> {
     config.validate()?;
     let scope = interface_index(interface)?;
-    let address = fs_address(interface, config)?;
+    let address = fs_address(interface)?;
     let identity_directory = PathBuf::from("/mnt/us/paperdrop/identity");
     std::fs::create_dir_all(&identity_directory)?;
     let identity = Identity::load_or_generate(&identity_directory)?;
@@ -900,7 +900,7 @@ fn interface_index(interface: &str) -> io::Result<u32> {
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "invalid interface index"))
 }
 
-fn fs_address(interface: &str, config: &Config) -> io::Result<Ipv6Addr> {
+fn fs_address(interface: &str) -> io::Result<Ipv6Addr> {
     let source: owly_awdl::MacAddr = std::fs::read_to_string("/sys/class/net/wlan0/address")?
         .trim()
         .parse()
@@ -918,7 +918,7 @@ fn fs_address(interface: &str, config: &Config) -> io::Result<Ipv6Addr> {
             };
             Ipv6Addr::from(bytes) == expected
         });
-    if !found || !config.destination.is_absolute() {
+    if !found {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TUN lacks the source MAC's EUI-64 link-local address",

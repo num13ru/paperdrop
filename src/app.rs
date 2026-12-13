@@ -127,12 +127,12 @@ struct PressedControl {
 pub struct Layout {
     pub animation: Rect,
     pub progress: Rect,
-    pub decline: Rect,
-    pub accept: Rect,
-    pub keep_both: Rect,
-    pub continue_receiving: Rect,
-    pub cancel_and_exit: Rect,
-    pub exit: Rect,
+    decline: Rect,
+    accept: Rect,
+    keep_both: Rect,
+    continue_receiving: Rect,
+    cancel_and_exit: Rect,
+    exit: Rect,
 }
 
 impl Layout {
@@ -214,32 +214,33 @@ impl Layout {
             x: point.x.min(u16::MAX - 1),
             y: point.y.min(u16::MAX - 1),
         };
+        let hits = |control| contains(self.button_rect(control), point);
         if app.confirm_exit {
-            if contains(self.continue_receiving, point) {
+            if hits(Control::ContinueReceiving) {
                 return Some(Control::ContinueReceiving);
             }
-            if contains(self.cancel_and_exit, point) {
+            if hits(Control::CancelAndExit) {
                 return Some(Control::CancelAndExit);
             }
-            return contains(self.exit, point).then_some(Control::Exit);
+            return hits(Control::Exit).then_some(Control::Exit);
         }
         if app.phase == Phase::IncomingTransfer && app.answered.is_none() {
-            if contains(self.decline, point) {
+            if hits(Control::Decline) {
                 return Some(Control::Decline);
             }
             if let Some(incoming) = app.incoming.as_ref().filter(|incoming| incoming.acceptable) {
-                if incoming.conflicts.is_empty() && contains(self.accept, point) {
+                if incoming.conflicts.is_empty() && hits(Control::Accept) {
                     return Some(Control::Accept);
                 }
-                if !incoming.conflicts.is_empty() && contains(self.keep_both, point) {
+                if !incoming.conflicts.is_empty() && hits(Control::KeepBoth) {
                     return Some(Control::KeepBoth);
                 }
-                if incoming.can_replace() && contains(self.accept, point) {
+                if incoming.can_replace() && hits(Control::ReplaceExisting) {
                     return Some(Control::ReplaceExisting);
                 }
             }
         }
-        (app.phase != Phase::Stopping && app.phase != Phase::Exited && contains(self.exit, point))
+        (app.phase != Phase::Stopping && app.phase != Phase::Exited && hits(Control::Exit))
             .then_some(Control::Exit)
     }
 }
@@ -253,17 +254,40 @@ fn contains(rect: Rect, point: Point) -> bool {
         && y < rect.y.saturating_add(rect.height)
 }
 
+pub(crate) enum Screen<'a> {
+    Starting,
+    PreparingRadio,
+    Discoverable(DiscoverableScreen<'a>),
+    Incoming(Option<&'a IncomingTransfer>),
+    Receiving {
+        progress: &'a TransferProgress,
+        frame: u8,
+    },
+    Finalizing,
+    Completed(Option<&'a CompletedTransfer>),
+    TransferFailed(Option<&'a str>),
+    FatalError(Option<&'a str>),
+    Stopping,
+    Exited,
+    ConfirmExit,
+}
+
+pub(crate) struct DiscoverableScreen<'a> {
+    pub receiver_name: &'a str,
+    pub animation_frame: u8,
+    pub last_received: Option<&'a CompletedTransfer>,
+}
+
 pub struct App {
     phase: Phase,
     receiver_name: String,
-    pub incoming: Option<IncomingTransfer>,
-    pub progress: TransferProgress,
-    pub completed: Option<CompletedTransfer>,
-    pub last_received: Option<CompletedTransfer>,
-    pub message: Option<String>,
-    pub confirm_exit: bool,
-    pub animation_frame: u8,
-    pub progress_frame: u8,
+    incoming: Option<IncomingTransfer>,
+    progress: TransferProgress,
+    last_received: Option<CompletedTransfer>,
+    message: Option<String>,
+    confirm_exit: bool,
+    animation_frame: u8,
+    progress_frame: u8,
     pub exit_error: Option<String>,
     answered: Option<bool>,
     deadline: Option<Instant>,
@@ -278,7 +302,6 @@ impl App {
             receiver_name: receiver_name.into(),
             incoming: None,
             progress: TransferProgress::default(),
-            completed: None,
             last_received: None,
             message: None,
             confirm_exit: false,
@@ -300,6 +323,46 @@ impl App {
         &self.receiver_name
     }
 
+    pub(crate) fn screen(&self) -> Screen<'_> {
+        if self.confirm_exit {
+            return Screen::ConfirmExit;
+        }
+        match self.phase {
+            Phase::Starting => Screen::Starting,
+            Phase::PreparingRadio => Screen::PreparingRadio,
+            Phase::Discoverable => Screen::Discoverable(DiscoverableScreen {
+                receiver_name: self.receiver_name(),
+                animation_frame: self.animation_frame,
+                last_received: self.last_received.as_ref(),
+            }),
+            Phase::IncomingTransfer => Screen::Incoming(self.incoming.as_ref()),
+            Phase::Receiving => Screen::Receiving {
+                progress: &self.progress,
+                frame: self.progress_frame,
+            },
+            Phase::Finalizing => Screen::Finalizing,
+            Phase::Completed => Screen::Completed(self.last_received.as_ref()),
+            Phase::TransferFailed => Screen::TransferFailed(self.message.as_deref()),
+            Phase::FatalError => Screen::FatalError(self.message.as_deref()),
+            Phase::Stopping => Screen::Stopping,
+            Phase::Exited => Screen::Exited,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn is_confirming_exit(&self) -> bool {
+        self.confirm_exit
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn progress_file_changed(&self, progress: &TransferProgress) -> bool {
+        progress.file_index != self.progress.file_index
+    }
+
+    pub(crate) fn has_indeterminate_progress(&self) -> bool {
+        self.phase == Phase::Receiving && self.progress.expected_bytes.is_none()
+    }
+
     pub fn next_deadline(&self) -> Option<Instant> {
         self.deadline
     }
@@ -311,7 +374,6 @@ impl App {
                 self.incoming = None;
                 self.answered = None;
                 self.progress = TransferProgress::default();
-                self.completed = None;
                 self.message = None;
                 self.deadline = None;
                 self.set_phase(Phase::Discoverable);
@@ -358,8 +420,7 @@ impl App {
                 self.set_phase(Phase::Finalizing);
             }
             AppEvent::Completed(completed) => {
-                self.last_received = Some(completed.clone());
-                self.completed = Some(completed);
+                self.last_received = Some(completed);
                 self.deadline = Some(now + RESULT_VISIBLE);
                 self.set_phase(Phase::Completed);
             }
@@ -449,7 +510,7 @@ impl App {
     }
 
     pub fn advance_indeterminate(&mut self) -> bool {
-        if self.phase != Phase::Receiving || self.progress.expected_bytes.is_some() {
+        if !self.has_indeterminate_progress() {
             return false;
         }
         self.progress_frame = (self.progress_frame + 1) % 6;

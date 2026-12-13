@@ -8,10 +8,11 @@ use std::path::Path;
 use std::time::Instant;
 
 use kindle_ui::display::Rect;
+use kindle_ui::input::{Point, TouchEvent};
 
 use crate::app::{
-    App, AppEvent, CompletedTransfer, Control, IDLE_RING_COUNT, IncomingTransfer, Layout,
-    OfferedFile, Phase, TransferProgress, format_bytes,
+    App, AppEvent, CompletedTransfer, Control, DiscoverableScreen, IDLE_RING_COUNT,
+    IncomingTransfer, Layout, OfferedFile, Phase, Screen, TransferProgress, format_bytes,
 };
 use canvas::{BLACK, Canvas, WHITE};
 use text::{Align, Font, TextRenderer};
@@ -38,13 +39,16 @@ impl Renderer {
         let heading_size = (u32::from(width) / 30).clamp(26, 42) as u16;
         let body_size = (u32::from(width) / 40).clamp(19, 32) as u16;
         let small_size = (u32::from(width) / 52).clamp(16, 24) as u16;
-        let margin = layout.exit.x;
+        let exit = layout.button_rect(Control::Exit);
+        let margin = exit.x;
+        let phase = app.phase();
+        let pressed = app.pressed_control();
         let content = Rect {
             x: margin,
             y: u32::from(title_size + small_size + 72),
-            width: layout.exit.width,
+            width: exit.width,
             height: layout
-                .decline
+                .button_rect(Control::Decline)
                 .y
                 .saturating_sub(u32::from(title_size + small_size + 96)),
         };
@@ -67,7 +71,7 @@ impl Renderer {
         )?;
         self.text.draw(
             canvas,
-            status_label(app.phase()),
+            status_label(phase),
             Rect {
                 x: margin,
                 y: u32::from(title_size + 32),
@@ -82,97 +86,102 @@ impl Renderer {
             BLACK,
         )?;
 
-        if app.confirm_exit {
-            self.exit_confirmation(canvas, app, layout, content, heading_size, body_size)?;
-        } else {
-            match app.phase() {
-                Phase::Starting => self.message_screen(
-                    canvas,
-                    content,
-                    "Starting PaperDrop",
-                    "Preparing display and touch input",
-                    heading_size,
-                    body_size,
-                )?,
-                Phase::PreparingRadio => self.message_screen(
-                    canvas,
-                    content,
-                    "Preparing wireless receiver",
-                    "The previous network and sleep settings will be restored on exit",
-                    heading_size,
-                    body_size,
-                )?,
-                Phase::Discoverable => self.discoverable(
-                    canvas,
-                    app,
-                    layout,
-                    content,
-                    heading_size,
-                    body_size,
-                    small_size,
-                )?,
-                Phase::IncomingTransfer => self.incoming(
-                    canvas,
-                    app,
-                    layout,
-                    content,
-                    heading_size,
-                    body_size,
-                    small_size,
-                )?,
-                Phase::Receiving => {
-                    self.receiving(canvas, app, layout, content, heading_size, body_size)?
-                }
-                Phase::Finalizing => self.message_screen(
-                    canvas,
-                    content,
-                    "Finalizing transfer",
-                    "Validating and publishing received files",
-                    heading_size,
-                    body_size,
-                )?,
-                Phase::Completed => {
-                    self.completed(canvas, app, content, heading_size, body_size)?
-                }
-                Phase::TransferFailed | Phase::FatalError => self.message_screen(
-                    canvas,
-                    content,
-                    if app.phase() == Phase::FatalError {
-                        "Receiver stopped"
-                    } else {
-                        "Transfer failed"
-                    },
-                    app.message
-                        .as_deref()
-                        .unwrap_or("No diagnostic detail available"),
-                    heading_size,
-                    body_size,
-                )?,
-                Phase::Stopping => self.message_screen(
-                    canvas,
-                    content,
-                    "Stopping PaperDrop…",
-                    "Closing AirDrop session\nRestoring Kindle Wi-Fi",
-                    heading_size,
-                    body_size,
-                )?,
-                Phase::Exited => self.message_screen(
-                    canvas,
-                    content,
-                    "PaperDrop exited",
-                    "Restoring the Kindle interface",
-                    heading_size,
-                    body_size,
-                )?,
+        match app.screen() {
+            Screen::ConfirmExit => {
+                self.exit_confirmation(canvas, pressed, layout, content, heading_size, body_size)?
             }
+            Screen::Starting => self.message_screen(
+                canvas,
+                content,
+                "Starting PaperDrop",
+                "Preparing display and touch input",
+                heading_size,
+                body_size,
+            )?,
+            Screen::PreparingRadio => self.message_screen(
+                canvas,
+                content,
+                "Preparing wireless receiver",
+                "The previous network and sleep settings will be restored on exit",
+                heading_size,
+                body_size,
+            )?,
+            Screen::Discoverable(screen) => self.discoverable(
+                canvas,
+                screen,
+                layout,
+                content,
+                heading_size,
+                body_size,
+                small_size,
+            )?,
+            Screen::Incoming(Some(incoming)) => self.incoming(
+                canvas,
+                incoming,
+                pressed,
+                layout,
+                content,
+                heading_size,
+                body_size,
+                small_size,
+            )?,
+            Screen::Incoming(None) => {}
+            Screen::Receiving { progress, frame } => self.receiving(
+                canvas,
+                progress,
+                frame,
+                layout,
+                content,
+                heading_size,
+                body_size,
+            )?,
+            Screen::Finalizing => self.message_screen(
+                canvas,
+                content,
+                "Finalizing transfer",
+                "Validating and publishing received files",
+                heading_size,
+                body_size,
+            )?,
+            Screen::Completed(completed) => {
+                self.completed(canvas, completed, content, heading_size, body_size)?
+            }
+            Screen::TransferFailed(message) | Screen::FatalError(message) => self.message_screen(
+                canvas,
+                content,
+                if phase == Phase::FatalError {
+                    "Receiver stopped"
+                } else {
+                    "Transfer failed"
+                },
+                message.unwrap_or("No diagnostic detail available"),
+                heading_size,
+                body_size,
+            )?,
+            Screen::Stopping => self.message_screen(
+                canvas,
+                content,
+                "Stopping PaperDrop…",
+                "Closing AirDrop session\nRestoring Kindle Wi-Fi",
+                heading_size,
+                body_size,
+            )?,
+            Screen::Exited => self.message_screen(
+                canvas,
+                content,
+                "PaperDrop exited",
+                "Restoring the Kindle interface",
+                heading_size,
+                body_size,
+            )?,
         }
 
-        if app.phase() != Phase::Exited {
+        if phase != Phase::Exited {
             self.button(
                 canvas,
-                layout.button_rect(Control::Exit),
+                exit,
                 "EXIT",
-                app.pressed_control() == Some(Control::Exit),
+                pressed == Some(Control::Exit),
                 body_size,
             )?;
         }
@@ -183,7 +192,7 @@ impl Renderer {
     fn discoverable(
         &mut self,
         canvas: &mut Canvas,
-        app: &App,
+        screen: DiscoverableScreen<'_>,
         layout: Layout,
         content: Rect,
         heading: u16,
@@ -199,7 +208,11 @@ impl Renderer {
         for index in 0..IDLE_RING_COUNT {
             let ring_radius = inner_radius
                 + (outer_radius - inner_radius) * u32::from(index) / u32::from(IDLE_RING_COUNT - 1);
-            let thickness = if index == app.animation_frame { 8 } else { 2 };
+            let thickness = if index == screen.animation_frame {
+                8
+            } else {
+                2
+            };
             canvas.ring(center_x, center_y, ring_radius, thickness)?;
         }
         let text_y = ring.y + ring.height + 24;
@@ -220,7 +233,7 @@ impl Renderer {
         )?;
         self.text.draw(
             canvas,
-            &format!("Select {} in AirDrop", app.receiver_name()),
+            &format!("Select {} in AirDrop", screen.receiver_name),
             Rect {
                 y: text_y + u32::from(heading + 28),
                 height: u32::from(body * 2 + 12),
@@ -233,7 +246,7 @@ impl Renderer {
             2,
             BLACK,
         )?;
-        if let Some(last) = &app.last_received {
+        if let Some(last) = screen.last_received {
             let summary = format!(
                 "Last received: {} · {}",
                 file_summary(&last.files),
@@ -262,22 +275,19 @@ impl Renderer {
     fn incoming(
         &mut self,
         canvas: &mut Canvas,
-        app: &App,
+        incoming: &IncomingTransfer,
+        pressed: Option<Control>,
         layout: Layout,
         content: Rect,
         heading: u16,
         body: u16,
         small: u16,
     ) -> io::Result<()> {
-        let Some(incoming) = &app.incoming else {
-            return Ok(());
-        };
         self.heading(canvas, "Incoming AirDrop", content, heading)?;
         let mut y = content.y + u32::from(heading + 54);
         let sender = format!("From: {}", incoming.sender);
         self.paragraph(canvas, &sender, content, y, body, 2)?;
         y += u32::from(body * 2 + 34);
-        let pressed = app.pressed_control();
         self.button(
             canvas,
             layout.button_rect(Control::Decline),
@@ -295,11 +305,11 @@ impl Renderer {
                 body,
             )?;
             if incoming.can_replace() {
-                let replace_size =
-                    small.min((layout.accept.width.saturating_sub(24) / 10).max(1) as u16);
+                let replace = layout.button_rect(Control::ReplaceExisting);
+                let replace_size = small.min((replace.width.saturating_sub(24) / 10).max(1) as u16);
                 self.button(
                     canvas,
-                    layout.button_rect(Control::ReplaceExisting),
+                    replace,
                     "REPLACE EXISTING",
                     pressed == Some(Control::ReplaceExisting),
                     replace_size,
@@ -409,18 +419,19 @@ impl Renderer {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments, reason = "Shared explicit layout metrics")]
     fn receiving(
         &mut self,
         canvas: &mut Canvas,
-        app: &App,
+        progress: &TransferProgress,
+        frame: u8,
         layout: Layout,
         content: Rect,
         heading: u16,
         body: u16,
     ) -> io::Result<()> {
         self.heading(canvas, "Receiving AirDrop", content, heading)?;
-        let file = app
-            .progress
+        let file = progress
             .current_file
             .as_deref()
             .unwrap_or("Waiting for file data");
@@ -445,7 +456,7 @@ impl Renderer {
             width: bar.width - 16,
             height: bar.height - 16,
         };
-        if let Some(percent) = app.progress.percent() {
+        if let Some(percent) = progress.percent() {
             let fill_width = (u128::from(inner.width) * u128::from(percent) / 100) as u32;
             if fill_width > 0 {
                 canvas.fill_rect(
@@ -474,7 +485,7 @@ impl Renderer {
         } else {
             let segments = 12;
             let segment_width = inner.width / segments;
-            let active = usize::from(app.progress_frame);
+            let active = usize::from(frame);
             for index in 0..segments as usize {
                 let distance = index
                     .abs_diff(active)
@@ -506,20 +517,17 @@ impl Renderer {
                 BLACK,
             )?;
         }
-        let received = format_bytes(app.progress.received_bytes);
-        let measurement = app
-            .progress
-            .expected_bytes
-            .map_or(received.clone(), |total| {
-                format!("{received} of {}", format_bytes(total))
-            });
+        let received = format_bytes(progress.received_bytes);
+        let measurement = progress.expected_bytes.map_or(received.clone(), |total| {
+            format!("{received} of {}", format_bytes(total))
+        });
         self.paragraph(canvas, &measurement, content, bar.y + 146, body, 2)
     }
 
     fn completed(
         &mut self,
         canvas: &mut Canvas,
-        app: &App,
+        completed: Option<&CompletedTransfer>,
         content: Rect,
         heading: u16,
         body: u16,
@@ -548,7 +556,7 @@ impl Renderer {
             },
             heading,
         )?;
-        if let Some(completed) = &app.completed {
+        if let Some(completed) = completed {
             let mut names = completed.files.iter().take(3).cloned().collect::<Vec<_>>();
             if completed.files.len() > names.len() {
                 names.push(format!("+ {} more", completed.files.len() - names.len()));
@@ -573,7 +581,7 @@ impl Renderer {
     fn exit_confirmation(
         &mut self,
         canvas: &mut Canvas,
-        app: &App,
+        pressed: Option<Control>,
         layout: Layout,
         content: Rect,
         heading: u16,
@@ -592,14 +600,14 @@ impl Renderer {
             canvas,
             layout.button_rect(Control::ContinueReceiving),
             "CONTINUE RECEIVING",
-            app.pressed_control() == Some(Control::ContinueReceiving),
+            pressed == Some(Control::ContinueReceiving),
             body,
         )?;
         self.button(
             canvas,
             layout.button_rect(Control::CancelAndExit),
             "CANCEL TRANSFER & EXIT",
-            app.pressed_control() == Some(Control::CancelAndExit),
+            pressed == Some(Control::CancelAndExit),
             body,
         )
     }
@@ -738,13 +746,16 @@ fn status_label(phase: Phase) -> &'static str {
     }
 }
 
+const PREVIEW_SIZE: (u16, u16) = (400, 800);
+
 /// Write deterministic host previews without opening Kindle devices or radio.
 pub fn write_previews(directory: &Path) -> io::Result<()> {
     std::fs::create_dir_all(directory)?;
     let now = Instant::now();
     let mut renderer = Renderer::new()?;
+    let (width, height) = PREVIEW_SIZE;
     for (name, app) in preview_apps(now) {
-        let mut canvas = Canvas::new(400, 800)?;
+        let mut canvas = Canvas::new(width, height)?;
         renderer.render(&app, &mut canvas)?;
         let mut encoded = format!("P5\n{} {}\n255\n", canvas.width(), canvas.height()).into_bytes();
         encoded.extend_from_slice(canvas.pixels());
@@ -782,8 +793,8 @@ fn preview_apps(now: Instant) -> Vec<(&'static str, App)> {
     preparing.apply(AppEvent::RadioPreparing, now);
     apps.push(("02-preparing-radio", preparing));
     let mut discoverable = App::new("PaperDrop");
+    discoverable.apply(AppEvent::Completed(completed.clone()), now);
     discoverable.apply(AppEvent::Discoverable, now);
-    discoverable.last_received = Some(completed.clone());
     apps.push(("03-discoverable", discoverable));
     let mut incoming_app = App::new("PaperDrop");
     incoming_app.apply(AppEvent::Discoverable, now);
@@ -850,7 +861,14 @@ fn preview_apps(now: Instant) -> Vec<(&'static str, App)> {
     confirmation.apply(AppEvent::Discoverable, now);
     confirmation.apply(AppEvent::Incoming(incoming), now);
     confirmation.apply(AppEvent::TransferStarted, now);
-    confirmation.confirm_exit = true;
+    let (width, height) = PREVIEW_SIZE;
+    let exit = Layout::new(width, height).button_rect(Control::Exit);
+    let point = Point {
+        x: (exit.x + exit.width / 2) as u16,
+        y: (exit.y + exit.height / 2) as u16,
+    };
+    let _ = confirmation.handle_touch(TouchEvent::Press(point), width, height);
+    let _ = confirmation.handle_touch(TouchEvent::Release(point), width, height);
     apps.push(("11-exit-confirmation", confirmation));
     apps
 }
@@ -858,7 +876,6 @@ fn preview_apps(now: Instant) -> Vec<(&'static str, App)> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use kindle_ui::input::{Point, TouchEvent};
 
     #[test]
     fn buttons_fill_only_while_pressed_and_clear_on_release_or_cancel() {
@@ -956,7 +973,13 @@ mod tests {
                 assert!(changed);
                 std::mem::swap(&mut previous, &mut next);
             }
-            assert_eq!(app.animation_frame, 0);
+            assert!(matches!(
+                app.screen(),
+                Screen::Discoverable(DiscoverableScreen {
+                    animation_frame: 0,
+                    ..
+                })
+            ));
         }
     }
 
