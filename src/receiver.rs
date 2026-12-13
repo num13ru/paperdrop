@@ -529,6 +529,25 @@ async fn serve_inner(
                 "port":AIRDROP_PORT, "seconds":seconds, "accept_files":true})
         );
     }
+    let result = serve_connections(config, listener, acceptor, seconds, &mut mode).await;
+    let withdrawn =
+        match tokio::time::timeout(Duration::from_secs(2), registration.withdraw()).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "mDNS withdrawal timed out",
+            )),
+        };
+    result.and(withdrawn)
+}
+
+async fn serve_connections(
+    config: &Config,
+    listener: TcpListener,
+    acceptor: TlsAcceptor,
+    seconds: u64,
+    mode: &mut ServerMode,
+) -> io::Result<()> {
     let (events, mut event_rx) = mpsc::unbounded_channel();
     let mut controls = std::collections::HashMap::new();
     let mut connections = JoinSet::new();
@@ -558,7 +577,7 @@ async fn serve_inner(
                     Err(error) => { result = Err(error); break; },
                 }
             },
-            action = next_action(&mut mode) => {
+            action = next_action(mode) => {
                 match action {
                     Some(UiAction::Accept(id) | UiAction::Decline(id)) => {
                         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
@@ -592,7 +611,7 @@ async fn serve_inner(
                         let acceptor = acceptor.clone();
                         let events = events.clone();
                         let config = config.clone();
-                        let policy = match &mode {
+                        let policy = match mode {
                             ServerMode::Automatic => ConnectionPolicy::Automatic,
                             ServerMode::Controlled { .. } => {
                                 let (commands, command_rx) = mpsc::unbounded_channel();
@@ -602,13 +621,11 @@ async fn serve_inner(
                         };
                         connections.spawn(async move {
                             let outcome = connection(stream, acceptor, config, id, policy, events.clone()).await;
-                            if let Err(error) = outcome {
-                                let _ = events.send(ConnectionEvent {
-                                    id,
-                                    kind: ConnectionEventKind::ConnectionFailed { error },
-                                });
-                            }
-                            id
+                            let kind = match outcome {
+                                Ok(()) => ConnectionEventKind::Closed,
+                                Err(error) => ConnectionEventKind::ConnectionFailed { error },
+                            };
+                            let _ = events.send(ConnectionEvent { id, kind });
                         });
                     }
                     Ok(_) => {
@@ -618,7 +635,10 @@ async fn serve_inner(
                 }
             }
             Some(event) = event_rx.recv() => {
-                match &mode {
+                if matches!(event.kind, ConnectionEventKind::Closed | ConnectionEventKind::ConnectionFailed { .. }) {
+                    controls.remove(&event.id);
+                }
+                match mode {
                     ServerMode::Automatic => {
                         if let Some(value) = event.into_json() {
                             println!("{value}");
@@ -634,23 +654,11 @@ async fn serve_inner(
                 }
             },
             Some(joined) = connections.join_next(), if !connections.is_empty() => {
-                if let Ok(id) = joined {
-                    controls.remove(&id);
-                    if active.is_some_and(|active| active.id == id) {
-                        active = None;
-                        if stopping {
-                            break;
-                        }
-                        if let ServerMode::Controlled { events, .. } = &mode
-                            && let Err(error) = send_app(events, AppEvent::Failed {
-                                message: "The sender closed the connection".into(),
-                                fatal: false,
-                            })
-                        {
-                            result = Err(error);
-                            break;
-                        }
-                    }
+                // A finished task may still have queued publication and close events.
+                // Only those ordered events can resolve its active transfer.
+                if let Err(error) = joined {
+                    result = Err(io::Error::other(error));
+                    break;
                 }
             },
         }
@@ -669,15 +677,7 @@ async fn serve_inner(
     }
     connections.abort_all();
     while connections.join_next().await.is_some() {}
-    let withdrawn =
-        match tokio::time::timeout(Duration::from_secs(2), registration.withdraw()).await {
-            Ok(result) => result,
-            Err(_) => Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "mDNS withdrawal timed out",
-            )),
-        };
-    result.and(withdrawn)
+    result
 }
 
 async fn next_action(mode: &mut ServerMode) -> Option<UiAction> {
@@ -933,10 +933,6 @@ async fn connection(
                     Some(ConnectionEventKind::Withdrawn)
                 }
                 TransferEvent::Protocol(Event::Close) => {
-                    let _ = events.send(ConnectionEvent {
-                        id,
-                        kind: ConnectionEventKind::Closed,
-                    });
                     let _ = tls.shutdown().await;
                     return Ok(());
                 }
@@ -1244,7 +1240,7 @@ mod tcp_tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn controlled_upload_waits_for_touch_acceptance() {
+    async fn controlled_upload_reports_publication_after_sender_closes() {
         let source = tempfile::tempdir().unwrap();
         let destination = tempfile::tempdir().unwrap();
         let file = source.path().join("controlled.txt");
@@ -1262,25 +1258,59 @@ mod tcp_tests {
             ..Config::default()
         };
         let (events, mut event_rx) = mpsc::unbounded_channel();
-        let (commands, command_rx) = mpsc::unbounded_channel();
+        let (actions, action_rx) = mpsc::unbounded_channel();
         let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            connection(
-                stream,
-                acceptor,
-                config,
-                42,
-                ConnectionPolicy::Controlled {
-                    commands: command_rx,
-                },
+            let mut mode = ServerMode::Controlled {
+                actions: Some(action_rx),
                 events,
-            )
-            .await
+            };
+            serve_connections(&config, listener, acceptor, 10, &mut mode).await
         });
-        let stream = TcpStream::connect(address).await.unwrap();
         let connector = tokio_rustls::TlsConnector::from(tls::client_config(None).unwrap());
-        let mut stream = connector.connect(tls::server_name(), stream).await.unwrap();
         let sender = sender::Config::new("touch fixture", "abcdef123456");
+        let next_result = async |events: &mut mpsc::UnboundedReceiver<AppEvent>| {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(event) = events.recv().await {
+                    if matches!(event, AppEvent::Completed(_) | AppEvent::Failed { .. }) {
+                        return event;
+                    }
+                }
+                panic!("receiver stopped before reporting a transfer result");
+            })
+            .await
+            .unwrap()
+        };
+
+        let stream = TcpStream::connect(address).await.unwrap();
+        let mut stream = connector.connect(tls::server_name(), stream).await.unwrap();
+        stream
+            .write_all(&ask_request(&sender, "fixture", &offer))
+            .await
+            .unwrap();
+        let AppEvent::Incoming(incoming) = event_rx.recv().await.unwrap() else {
+            panic!("expected an incoming transfer");
+        };
+        actions.send(UiAction::Accept(incoming.id)).unwrap();
+        assert!(
+            response(&mut stream)
+                .await
+                .unwrap()
+                .starts_with(b"HTTP/1.1 200")
+        );
+        stream
+            .write_all(&upload_head("fixture", Compressor::Gzip, body.len() as u64))
+            .await
+            .unwrap();
+        stream.shutdown().await.unwrap();
+        drop(stream);
+        assert!(matches!(
+            next_result(&mut event_rx).await,
+            AppEvent::Failed { .. }
+        ));
+        assert!(!destination.path().join("controlled.txt").exists());
+
+        let stream = TcpStream::connect(address).await.unwrap();
+        let mut stream = connector.connect(tls::server_name(), stream).await.unwrap();
         stream
             .write_all(&ask_request(&sender, "fixture", &offer))
             .await
@@ -1290,15 +1320,12 @@ mod tcp_tests {
                 .await
                 .is_err()
         );
-        let request = event_rx.recv().await.unwrap();
-        assert_eq!(request.id, 42);
-        assert!(
-            matches!(request.kind, ConnectionEventKind::Request { ref incoming, .. }
-            if incoming.sender == "touch fixture" && incoming.acceptable)
-        );
-        commands
-            .send(ConnectionCommand::Answer(true, None))
-            .unwrap();
+        let AppEvent::Incoming(incoming) = event_rx.recv().await.unwrap() else {
+            panic!("expected an incoming transfer");
+        };
+        assert_eq!(incoming.sender, "touch fixture");
+        assert!(incoming.acceptable);
+        actions.send(UiAction::Accept(incoming.id)).unwrap();
         let answer = response(&mut stream).await.unwrap();
         assert!(answer.starts_with(b"HTTP/1.1 200"), "{answer:?}");
         stream
@@ -1306,12 +1333,28 @@ mod tcp_tests {
             .await
             .unwrap();
         stream.write_all(&body).await.unwrap();
-        let answer = response(&mut stream).await.unwrap();
-        assert!(answer.starts_with(b"HTTP/1.1 200"), "{answer:?}");
+        stream.shutdown().await.unwrap();
+        drop(stream);
+
+        let result = next_result(&mut event_rx).await;
+        let AppEvent::Completed(completed) = result else {
+            panic!("expected publication, got {result:?}");
+        };
+        assert_eq!(completed.files, ["controlled.txt"]);
         assert_eq!(
             std::fs::read(destination.path().join("controlled.txt")).unwrap(),
             b"touch-controlled transfer"
         );
-        server.abort();
+        actions
+            .send(UiAction::Exit {
+                cancel_transfer: false,
+            })
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(event_rx.recv().await.is_none());
     }
 }
