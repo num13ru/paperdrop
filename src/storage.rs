@@ -85,7 +85,7 @@ impl Staging {
         Ok(())
     }
 
-    pub(crate) fn publish(self) -> Result<usize, (usize, io::Error)> {
+    pub(crate) fn publish(self) -> Result<Vec<String>, (usize, io::Error)> {
         if self.active.is_some() || self.complete.is_empty() {
             return Err((0, invalid("upload has no complete file set")));
         }
@@ -93,7 +93,7 @@ impl Staging {
             rename_noreplace(&self.directory, name, &self.destination)
                 .map_err(|error| (published, error))?;
         }
-        Ok(self.complete.len())
+        Ok(self.complete)
     }
 }
 

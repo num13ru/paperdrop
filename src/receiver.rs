@@ -6,6 +6,7 @@ use owly_airdrop::driver::tls::{self, Identity};
 use owly_airdrop::proto::messages::Offer;
 use owly_airdrop::proto::receiver::{self, Connection, Event};
 
+use crate::app::{CompletedTransfer, OfferedFile, TransferProgress};
 use crate::config::Config;
 use crate::storage::{Staging, validate_name};
 
@@ -26,7 +27,9 @@ pub fn tls_config(identity: &Identity) -> io::Result<Arc<rustls::ServerConfig>> 
 pub enum TransferEvent {
     Protocol(Event),
     Receiving,
-    Completed { files: usize },
+    Progress(TransferProgress),
+    Finalizing,
+    Completed(CompletedTransfer),
     Failed { published: usize, error: io::Error },
 }
 
@@ -38,6 +41,9 @@ pub struct Session {
     limit: u64,
     staging: Option<Staging>,
     pending: Option<bool>,
+    offered: Vec<OfferedFile>,
+    progress: TransferProgress,
+    deferred: Option<TransferEvent>,
     closed: bool,
 }
 
@@ -55,6 +61,9 @@ impl Session {
             limit: config.max_transfer_bytes,
             staging: None,
             pending: None,
+            offered: Vec::new(),
+            progress: TransferProgress::default(),
+            deferred: None,
             closed: false,
         })
     }
@@ -101,15 +110,20 @@ impl Session {
         self.closed = true;
         self.pending = None;
         self.staging = None;
+        self.deferred = None;
     }
 
     pub fn poll(&mut self) -> Option<TransferEvent> {
         if self.closed {
             return None;
         }
+        if let Some(event) = self.deferred.take() {
+            return Some(event);
+        }
         while let Some(event) = self.connection.poll() {
             let result = match event {
                 Event::Ask(ref ask) => {
+                    self.offered = offered_files(&ask.offer);
                     self.pending = Some(offer_allowed(&ask.offer, self.limit));
                     return Some(TransferEvent::Protocol(event));
                 }
@@ -120,6 +134,11 @@ impl Session {
                 Event::UploadStarted => match Staging::new(&self.destination, self.limit) {
                     Ok(staging) => {
                         self.staging = Some(staging);
+                        self.progress = TransferProgress {
+                            expected_bytes: expected_bytes(&self.offered),
+                            file_count: self.offered.len(),
+                            ..TransferProgress::default()
+                        };
                         return Some(TransferEvent::Receiving);
                     }
                     Err(error) => Err(stage_error("staging", error)),
@@ -128,14 +147,33 @@ impl Session {
                     io::ErrorKind::InvalidData,
                     "directory uploads are unsupported",
                 )),
-                Event::CreateFile(path) => self
-                    .stage()
-                    .and_then(|stage| stage.create(&path))
-                    .map_err(|error| stage_error("create", error)),
-                Event::Data(bytes) => self
-                    .stage()
-                    .and_then(|stage| stage.write(&bytes))
-                    .map_err(|error| stage_error("write", error)),
+                Event::CreateFile(path) => {
+                    let name = path.last().to_owned();
+                    let result = self
+                        .stage()
+                        .and_then(|stage| stage.create(&path))
+                        .map_err(|error| stage_error("create", error));
+                    if result.is_ok() {
+                        self.progress.file_index =
+                            Some(self.progress.file_index.map_or(1, |index| index + 1));
+                        self.progress.current_file = Some(name);
+                        return Some(TransferEvent::Progress(self.progress.clone()));
+                    }
+                    result
+                }
+                Event::Data(bytes) => {
+                    let written = bytes.len() as u64;
+                    let result = self
+                        .stage()
+                        .and_then(|stage| stage.write(&bytes))
+                        .map_err(|error| stage_error("write", error));
+                    if result.is_ok() {
+                        self.progress.received_bytes =
+                            self.progress.received_bytes.saturating_add(written);
+                        return Some(TransferEvent::Progress(self.progress.clone()));
+                    }
+                    result
+                }
                 Event::EndFile => self
                     .stage()
                     .and_then(Staging::end_file)
@@ -152,13 +190,17 @@ impl Session {
                             .map(|_| ())
                             .map_err(|_| "document publication failed".into()),
                     );
-                    return Some(match result {
-                        Ok(files) => TransferEvent::Completed { files },
+                    self.deferred = Some(match result {
+                        Ok(files) => TransferEvent::Completed(CompletedTransfer {
+                            total_bytes: self.progress.received_bytes,
+                            files,
+                        }),
                         Err((published, error)) => TransferEvent::Failed {
                             published,
                             error: stage_error("publish", error),
                         },
                     });
+                    return Some(TransferEvent::Finalizing);
                 }
                 Event::UploadFailed(_) => {
                     self.staging = None;
@@ -196,6 +238,25 @@ impl Session {
 
 fn stage_error(stage: &'static str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{stage}: {error}"))
+}
+
+fn offered_files(offer: &Offer) -> Vec<OfferedFile> {
+    match offer {
+        Offer::Files(files) => files
+            .iter()
+            .map(|file| OfferedFile {
+                name: file.name.clone(),
+                size: file.size,
+            })
+            .collect(),
+        Offer::Urls(_) => Vec::new(),
+    }
+}
+
+fn expected_bytes(files: &[OfferedFile]) -> Option<u64> {
+    files
+        .iter()
+        .try_fold(0_u64, |total, file| total.checked_add(file.size?))
 }
 
 fn offer_allowed(offer: &Offer, limit: u64) -> bool {
@@ -422,9 +483,21 @@ async fn connection(
                     window = (0, Instant::now() + RATE_WINDOW);
                     let _ = events.send(json!({"event":"upload_started"}));
                 }
-                TransferEvent::Completed { files } => {
+                TransferEvent::Progress(progress) => {
+                    let _ = events.send(json!({"event":"progress",
+                        "received_bytes":progress.received_bytes,
+                        "expected_bytes":progress.expected_bytes,
+                        "current_file":progress.current_file,
+                        "file_index":progress.file_index,
+                        "file_count":progress.file_count}));
+                }
+                TransferEvent::Finalizing => {
+                    let _ = events.send(json!({"event":"finalizing"}));
+                }
+                TransferEvent::Completed(completed) => {
                     receiving = false;
-                    let _ = events.send(json!({"event":"received", "files":files}));
+                    let _ = events.send(json!({"event":"received", "files":completed.files.len(),
+                        "names":completed.files, "total_bytes":completed.total_bytes}));
                 }
                 TransferEvent::Failed { published, error } => {
                     let _ = events.send(json!({"event":"transfer_failed", "published":published,

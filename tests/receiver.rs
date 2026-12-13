@@ -64,11 +64,29 @@ fn accepts_a_valid_upload_and_publishes_the_verified_content() {
     let (offer, body) = fixture();
     let mut receiver = session(dest.path(), 1024);
     accept(&mut receiver, &offer);
-    assert!(
-        upload(&mut receiver, &body)
-            .iter()
-            .any(|e| matches!(e, TransferEvent::Completed { files: 1 }))
-    );
+    let events = upload(&mut receiver, &body);
+    let finalizing = events
+        .iter()
+        .position(|event| matches!(event, TransferEvent::Finalizing))
+        .unwrap();
+    let completed = events
+        .iter()
+        .position(|event| matches!(event, TransferEvent::Completed(_)))
+        .unwrap();
+    assert!(finalizing < completed);
+    assert!(events[..finalizing].iter().any(|event| {
+        matches!(event, TransferEvent::Progress(progress)
+            if progress.received_bytes == CONTENT.len() as u64
+                && progress.expected_bytes == Some(CONTENT.len() as u64)
+                && progress.current_file.as_deref() == Some("book.epub")
+                && progress.file_index == Some(1)
+                && progress.file_count == 1)
+    }));
+    assert!(events.iter().any(|event| {
+        matches!(event, TransferEvent::Completed(completed)
+            if completed.files == ["book.epub"]
+                && completed.total_bytes == CONTENT.len() as u64)
+    }));
     let payload = std::fs::read(dest.path().join("book.epub")).unwrap();
     assert_eq!(Sha256::digest(payload), Sha256::digest(CONTENT));
     assert_eq!(dest.path().read_dir().unwrap().count(), 1);
