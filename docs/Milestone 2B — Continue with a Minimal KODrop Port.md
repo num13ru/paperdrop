@@ -157,3 +157,9 @@ Host and Linux validation passed before the final attempt: Owly 80 tests, PaperD
 `11fbc3434a6ec8df077ac035bffe2492e33445ac17fd854339168d435b7a4670`
 
 The received copy is preserved beside the report. The final doctor reports both helpers absent, `paperdrop0` and `radiotap0` absent, no session lock, and `recovery_required:false`. This satisfies the native Apple AirDrop file-integrity and radio-resource cleanup acceptance criteria.
+
+### EPUB and on-device readability checks
+
+`artifacts/hardware/run.lFGqCi.kHoVyb/report.log` records a successful 1,559-byte EPUB AirDrop followed by two attempts to send the same name again. The first transfer published one file; the repeats failed at `create` with `entity already exists`, confirming that existing documents are not overwritten. The received EPUB is preserved beside the report and matches `artifacts/hardware/milestone-2b/paperdrop-airdrop-fixture.epub` exactly, with SHA-256 `373ae3ba8ad387be92290e6a57912d6428396282c6147feb02be6f61af7ebe05`. The run exited 0 and final radio cleanup was clean.
+
+The directly sideloaded EPUB did not appear in the PW6 local library, so EPUB is not claimed as a verified readable format. The previously transferred `paperdrop-airdrop-fixture.txt` was opened on the device and its contents were verified by the user, completing the native-document readability check.
