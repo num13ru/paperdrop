@@ -35,9 +35,11 @@ impl Rect {
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Waveform {
-    /// High-quality monochrome transition; used for screens and restoration.
+    /// Full grayscale refresh for restoring the Kindle screen.
     Gc16,
-    /// Conservative black/white partial update for small animated regions.
+    /// Grayscale transition confined to the changed region.
+    Gc16Partial,
+    /// Fast partial update for black and white transitions.
     Du,
 }
 
@@ -58,6 +60,12 @@ mod native {
     use std::io;
     use std::os::fd::AsRawFd;
     use std::ptr::NonNull;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    struct Damage {
+        region: Rect,
+        waveform: Waveform,
+    }
 
     const FBIOGET_VSCREENINFO: libc::c_ulong = 0x4600;
     const FBIOGET_FSCREENINFO: libc::c_ulong = 0x4602;
@@ -383,8 +391,26 @@ mod native {
             self.refresh(region, waveform)
         }
 
-        /// Compare the visible page with the last rendered Gray8 canvas.
-        pub fn visible_matches(&self, pixels: &[u8], stride: usize) -> Result<bool> {
+        /// Repaint changed pixels using DU for monochrome and partial GC16 for gray.
+        pub fn present_changed(
+            &mut self,
+            pixels: &[u8],
+            stride: usize,
+            region: Rect,
+        ) -> Result<()> {
+            if let Some(damage) = self.visible_damage(pixels, stride, region)? {
+                self.present(pixels, stride, damage.region, damage.waveform)?;
+            }
+            Ok(())
+        }
+
+        fn visible_damage(
+            &self,
+            pixels: &[u8],
+            stride: usize,
+            region: Rect,
+        ) -> Result<Option<Damage>> {
+            region.validate(u32::from(self.info.width), u32::from(self.info.height))?;
             let width = usize::from(self.info.width);
             let height = usize::from(self.info.height);
             ensure!(
@@ -396,19 +422,41 @@ mod native {
             );
             let xoffset = usize::try_from(self.geometry.xoffset)?;
             let yoffset = usize::try_from(self.geometry.yoffset)?;
-            for (row, source) in pixels.chunks_exact(stride).take(height).enumerate() {
-                let offset = (yoffset + row) * self.info.line_length + xoffset;
-                for (column, &expected) in source[..width].iter().enumerate() {
+            let x = usize::try_from(region.x)?;
+            let y = usize::try_from(region.y)?;
+            let right_edge = usize::try_from(region.x + region.width)?;
+            let bottom_edge = usize::try_from(region.y + region.height)?;
+            let (mut left, mut top, mut right, mut bottom) = (width, height, 0, 0);
+            let mut waveform = Waveform::Du;
+            for row in y..bottom_edge {
+                let offset = (yoffset + row) * self.info.line_length + xoffset + x;
+                let source = &pixels[row * stride + x..row * stride + right_edge];
+                for (index, &expected) in source.iter().enumerate() {
                     // SAFETY: Display::open validated the visible page against the full mapping.
                     let actual = unsafe {
-                        std::ptr::read_volatile(self.address.as_ptr().add(offset + column))
+                        std::ptr::read_volatile(self.address.as_ptr().add(offset + index))
                     };
                     if actual != expected {
-                        return Ok(false);
+                        let column = x + index;
+                        left = left.min(column);
+                        top = top.min(row);
+                        right = right.max(column + 1);
+                        bottom = row + 1;
+                        if !matches!(actual, 0 | 255) || !matches!(expected, 0 | 255) {
+                            waveform = Waveform::Gc16Partial;
+                        }
                     }
                 }
             }
-            Ok(true)
+            Ok((left < right).then(|| Damage {
+                region: Rect {
+                    x: left as u32,
+                    y: top as u32,
+                    width: (right - left) as u32,
+                    height: (bottom - top) as u32,
+                },
+                waveform,
+            }))
         }
 
         pub fn refresh(&mut self, region: Rect, waveform: Waveform) -> Result<()> {
@@ -586,6 +634,7 @@ mod native {
     fn update_request(region: Rect, marker: u32, waveform: Waveform) -> UpdateDataMtk {
         let (waveform_mode, update_mode) = match waveform {
             Waveform::Gc16 => (WAVEFORM_GC16, UPDATE_MODE_FULL),
+            Waveform::Gc16Partial => (WAVEFORM_GC16, UPDATE_MODE_PARTIAL),
             Waveform::Du => (WAVEFORM_DU, UPDATE_MODE_PARTIAL),
         };
         UpdateDataMtk {
@@ -742,24 +791,62 @@ mod native {
                 unsafe { std::slice::from_raw_parts(display.address.as_ptr(), mapping_len) };
             assert_eq!(actual, expected);
 
-            display
-                .write_region(
-                    &canvas,
-                    7,
-                    Rect {
-                        x: 0,
-                        y: 0,
-                        width: 5,
-                        height: 4,
-                    },
-                )
-                .unwrap();
-            assert!(display.visible_matches(&canvas, 7).unwrap());
+            let screen = Rect {
+                x: 0,
+                y: 0,
+                width: 5,
+                height: 4,
+            };
+            let monochrome = [0; 28];
+            display.write_region(&monochrome, 7, screen).unwrap();
+            assert_eq!(
+                display.visible_damage(&monochrome, 7, screen).unwrap(),
+                None
+            );
             display.write_raw(38, &[255]).unwrap();
-            assert!(display.visible_matches(&canvas, 7).unwrap());
+            assert_eq!(
+                display.visible_damage(&monochrome, 7, screen).unwrap(),
+                None
+            );
             display.write_raw(33, &[255]).unwrap();
-            assert!(!display.visible_matches(&canvas, 7).unwrap());
-            assert!(display.visible_matches(&canvas, 4).is_err());
+            display.write_raw(46, &[255]).unwrap();
+            let region = Rect {
+                x: 1,
+                y: 2,
+                width: 4,
+                height: 2,
+            };
+            assert_eq!(
+                display.visible_damage(&monochrome, 7, screen).unwrap(),
+                Some(Damage {
+                    region,
+                    waveform: Waveform::Du,
+                })
+            );
+            display.write_raw(33, &[128]).unwrap();
+            assert_eq!(
+                display.visible_damage(&monochrome, 7, screen).unwrap(),
+                Some(Damage {
+                    region,
+                    waveform: Waveform::Gc16Partial,
+                })
+            );
+            let bottom_right = Rect {
+                x: 4,
+                y: 3,
+                width: 1,
+                height: 1,
+            };
+            assert_eq!(
+                display
+                    .visible_damage(&monochrome, 7, bottom_right)
+                    .unwrap(),
+                Some(Damage {
+                    region: bottom_right,
+                    waveform: Waveform::Du,
+                })
+            );
+            assert!(display.visible_damage(&monochrome, 4, screen).is_err());
         }
 
         #[test]
@@ -780,6 +867,10 @@ mod native {
             let partial = update_request(region, 8, Waveform::Du);
             assert_eq!(partial.waveform_mode, WAVEFORM_DU);
             assert_eq!(partial.update_mode, UPDATE_MODE_PARTIAL);
+            let repair = update_request(region, 9, Waveform::Gc16Partial);
+            assert_eq!(repair.waveform_mode, WAVEFORM_GC16);
+            assert_eq!(repair.update_mode, UPDATE_MODE_PARTIAL);
+            assert_eq!(repair.update_region, full.update_region);
         }
     }
 }

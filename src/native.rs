@@ -13,7 +13,7 @@ mod platform {
     use std::thread;
     use std::time::{Duration, Instant};
 
-    use kindle_ui::display::{Display, Rect, Waveform};
+    use kindle_ui::display::{Display, Rect};
     use kindle_ui::input::Touch;
     use kindle_ui::power::{PowerEvent, PowerMonitor};
     use kindle_ui::wait::{EventNotifier, EventWait};
@@ -296,49 +296,38 @@ mod platform {
                 progress_dirty = false;
                 continue;
             }
-            if Instant::now() >= next_display_check {
-                full_redraw |= !display
-                    .visible_matches(frame.pixels(), frame.stride())
-                    .map_err(io::Error::other)?;
-                next_display_check = Instant::now() + DISPLAY_CHECK;
-            }
+            let check_display = Instant::now() >= next_display_check;
             if full_redraw {
                 present(display, renderer, frame, app, None)?;
                 full_redraw = false;
                 progress_dirty = false;
                 last_progress = Instant::now();
                 last_idle_frame = last_progress;
+                next_display_check = last_progress + DISPLAY_CHECK;
             } else if Instant::now() >= last_idle_frame + IDLE_FRAME && app.advance_animation() {
-                present(
-                    display,
-                    renderer,
-                    frame,
-                    app,
-                    Some((
-                        Layout::new(frame.width(), frame.height()).animation,
-                        Waveform::Du,
-                    )),
-                )?;
+                let region =
+                    (!check_display).then(|| Layout::new(frame.width(), frame.height()).animation);
+                present(display, renderer, frame, app, region)?;
                 last_idle_frame = Instant::now();
-            } else if app.advance_indeterminate() {
-                progress_dirty = true;
-            }
-            if progress_dirty
-                && !full_redraw
-                && Instant::now().duration_since(last_progress) >= PROGRESS_REFRESH
-            {
-                present(
-                    display,
-                    renderer,
-                    frame,
-                    app,
-                    Some((
-                        Layout::new(frame.width(), frame.height()).progress,
-                        Waveform::Du,
-                    )),
-                )?;
-                progress_dirty = false;
-                last_progress = Instant::now();
+                if check_display {
+                    next_display_check = last_idle_frame + DISPLAY_CHECK;
+                }
+            } else {
+                progress_dirty |= app.advance_indeterminate();
+                if progress_dirty && last_progress.elapsed() >= PROGRESS_REFRESH {
+                    let region = (!check_display)
+                        .then(|| Layout::new(frame.width(), frame.height()).progress);
+                    present(display, renderer, frame, app, region)?;
+                    progress_dirty = false;
+                    last_progress = Instant::now();
+                } else if check_display {
+                    display
+                        .present_changed(frame.pixels(), frame.stride(), screen(frame))
+                        .map_err(io::Error::other)?;
+                }
+                if check_display {
+                    next_display_check = Instant::now() + DISPLAY_CHECK;
+                }
             }
         }
     }
@@ -347,25 +336,29 @@ mod platform {
         Some(left.map_or(right, |left| left.min(right)))
     }
 
+    fn screen(frame: &Frame) -> Rect {
+        Rect {
+            x: 0,
+            y: 0,
+            width: u32::from(frame.width()),
+            height: u32::from(frame.height()),
+        }
+    }
+
     fn present(
         display: &mut Display,
         renderer: &mut Renderer,
         frame: &mut Frame,
         app: &App,
-        partial: Option<(Rect, Waveform)>,
+        region: Option<Rect>,
     ) -> io::Result<()> {
         renderer.render(app, frame)?;
-        let (region, waveform) = partial.unwrap_or((
-            Rect {
-                x: 0,
-                y: 0,
-                width: u32::from(frame.width()),
-                height: u32::from(frame.height()),
-            },
-            Waveform::Gc16,
-        ));
         display
-            .present(frame.pixels(), frame.stride(), region, waveform)
+            .present_changed(
+                frame.pixels(),
+                frame.stride(),
+                region.unwrap_or_else(|| screen(frame)),
+            )
             .map_err(io::Error::other)
     }
 
