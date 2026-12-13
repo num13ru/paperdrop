@@ -37,7 +37,8 @@ digest() {
 }
 
 verify_payload() {
-    if [[ ! -s $binary ]] || ! sh scripts/check-elf.sh "$binary" >/dev/null; then
+    local release=$1
+    if [[ ! -s $release ]] || ! sh scripts/check-elf.sh "$release" >/dev/null; then
         echo 'Build the static Kindle ARMv7 release first.' >&2
         exit 1
     fi
@@ -58,13 +59,98 @@ verify_payload() {
 
 replace_remote() {
     local source=$1 remote=$2
-    mtp rm --yes "$remote.next" >/dev/null 2>&1 || true
-    mtp put "$source" "$remote.next" --verify
-    mtp mv "$remote.next" "$remote" --replace
+    mtp put "$source" "$remote" --replace --verify
+}
+
+download_pair() {
+    local remote=$1 local_file=$2
+    mtp get "$remote" "$local_file" &&
+        mtp get "$remote.sha256" "$local_file.sha256"
+}
+
+verify_pair() {
+    local file=$1 expected actual
+    expected=$(cat "$file.sha256") &&
+        [[ $expected =~ ^[0-9a-f]{64}$ ]] &&
+        actual=$(digest "$file") &&
+        [[ ${actual%% *} == "$expected" ]]
+}
+
+upload_pair() {
+    local source=$1 remote=$2
+    # Publish the checksum first so an interrupted activation fails closed.
+    replace_remote "$source.sha256" "$remote.sha256" &&
+        replace_remote "$source" "$remote"
+}
+
+activate_ui() {
+    local source=$1 fallback=${2:-}
+    if upload_pair "$source" "$active" &&
+        download_pair "$active" "$scratch/activated" &&
+        cmp "$source.sha256" "$scratch/activated.sha256" &&
+        verify_pair "$scratch/activated"; then
+        printf 'Verified active UI SHA-256 %s\n' "$(cat "$source.sha256")"
+        return 0
+    fi
+
+    echo 'PaperDrop UI activation failed.' >&2
+    if [[ -n $fallback ]] && upload_pair "$fallback" "$active"; then
+        echo 'Restored and verified the fallback UI.' >&2
+    else
+        echo 'Reconnect USB and run scripts/deploy.sh rollback before launching PaperDrop.' >&2
+    fi
+    return 1
+}
+
+listed_names() {
+    local folder=$1
+    shift
+    mtp ls --json "$folder" | python3 -c '
+import json, sys
+names = {item["filename"] for item in json.load(sys.stdin)["objects"]}
+print("\n".join(name for name in sys.argv[1:] if name in names))
+' "$@"
+}
+
+listed() {
+    grep -Fxq -- "$2" <<< "$1"
+}
+
+sync_support_file() {
+    local source=$1 remote=$2 names=$3 installed=$scratch/${2##*/}.installed
+    if listed "$names" "${remote##*/}"; then
+        mtp get "$remote" "$installed" || return
+        if cmp -s "$source" "$installed"; then
+            return 0
+        fi
+    fi
+    replace_remote "$source" "$remote"
 }
 
 if [[ $1 == install || $1 == update ]]; then
-    verify_payload
+    release=$scratch/release
+    if [[ -f $binary ]]; then
+        cp "$binary" "$release"
+    fi
+    verify_payload "$release"
+    binary_digest=$(digest "$release")
+    printf '%s\n' "${binary_digest%% *}" > "$release.sha256"
+fi
+
+if [[ $1 == update || $1 == rollback ]]; then
+    active=$extension/bin/paperdrop.app
+    previous=$active.previous
+    bin_names=$(listed_names "$extension/bin" paperdrop.app paperdrop.app.sha256 run.sh status.sh)
+    active_state=missing
+    if listed "$bin_names" paperdrop.app && listed "$bin_names" paperdrop.app.sha256; then
+        download_pair "$active" "$scratch/current"
+        active_state=invalid
+        if verify_pair "$scratch/current"; then
+            active_state=verified
+        fi
+    elif listed "$bin_names" paperdrop.app || listed "$bin_names" paperdrop.app.sha256; then
+        active_state=invalid
+    fi
 fi
 
 if [[ $1 == install ]]; then
@@ -77,14 +163,12 @@ with open(sys.argv[1]) as source:
         echo 'Cannot confirm that the PaperDrop extension path is unused.' >&2
         exit 1
     fi
-    binary_digest=$(digest "$binary")
-    printf '%s\n' "${binary_digest%% *}" > "$scratch/paperdrop.sha256"
     mtp mkdir "$extension"
     mtp mkdir "$extension/bin"
-    mtp put "$binary" "$extension/bin/paperdrop" --verify
-    mtp put "$scratch/paperdrop.sha256" "$extension/bin/paperdrop.sha256" --verify
-    mtp put "$binary" "$extension/bin/paperdrop.app" --verify
-    mtp put "$scratch/paperdrop.sha256" "$extension/bin/paperdrop.app.sha256" --verify
+    mtp put "$release" "$extension/bin/paperdrop" --verify
+    mtp put "$release.sha256" "$extension/bin/paperdrop.sha256" --verify
+    mtp put "$release" "$extension/bin/paperdrop.app" --verify
+    mtp put "$release.sha256" "$extension/bin/paperdrop.app.sha256" --verify
     mtp put "$bundle/bin/run.sh" "$extension/bin/run.sh" --verify
     mtp put "$bundle/bin/status.sh" "$extension/bin/status.sh" --verify
     for module in "${modules[@]}"; do
@@ -98,71 +182,48 @@ with open(sys.argv[1]) as source:
     mtp put "$bundle/menu.json" "$extension/menu.json" --verify
     echo 'Unplug USB, then select PaperDrop → Launch PaperDrop in KUAL.'
 elif [[ $1 == update ]]; then
-    active=$extension/bin/paperdrop.app
-    previous=$extension/bin/paperdrop.app.previous
-    next=$extension/bin/paperdrop.app.next
-    binary_digest=$(digest "$binary")
-    printf '%s\n' "${binary_digest%% *}" > "$scratch/paperdrop.app.sha256"
-    backup_source=$active
-    if ! { mtp get "$active" "$scratch/old-app" && mtp get "$active.sha256" "$scratch/old-app.sha256"; }; then
-        # Bootstrap the separate UI slot from an existing diagnostic install.
-        backup_source=$extension/bin/paperdrop
-        mtp get "$backup_source" "$scratch/old-app"
-        mtp get "$backup_source.sha256" "$scratch/old-app.sha256"
+    menu_names=$(listed_names "$extension" menu.json)
+    case $active_state in
+        missing)
+            # Bootstrap the UI slot from the verified diagnostic installation.
+            download_pair "$extension/bin/paperdrop" "$scratch/current"
+            if ! verify_pair "$scratch/current"; then
+                echo 'The installed diagnostic binary failed checksum verification.' >&2
+                exit 1
+            fi
+            ;;
+        invalid)
+            echo 'The active UI pair is incomplete or invalid. Run scripts/deploy.sh rollback first.' >&2
+            exit 1
+            ;;
+    esac
+    if [[ $active_state == verified && ${binary_digest%% *} == "$(cat "$scratch/current.sha256")" ]]; then
+        printf 'Already active and verified at SHA-256 %s\n' "${binary_digest%% *}"
+    else
+        upload_pair "$scratch/current" "$previous"
+        activate_ui "$release" "$scratch/current"
     fi
-    old_digest=$(digest "$scratch/old-app")
-    expected_old=$(cat "$scratch/old-app.sha256")
-    if [[ ! $expected_old =~ ^[0-9a-f]{64}$ || ${old_digest%% *} != "$expected_old" ]]; then
-        echo 'The installed UI binary does not match its checksum; update refused.' >&2
-        exit 1
-    fi
-    # Kindle MTP can reject large remote copies; upload the verified backup instead.
-    replace_remote "$scratch/old-app" "$previous"
-    replace_remote "$scratch/old-app.sha256" "$previous.sha256"
-    mtp get "$previous" "$scratch/previous-app"
-    cmp "$scratch/old-app" "$scratch/previous-app"
-    mtp rm --yes "$next" >/dev/null 2>&1 || true
-    mtp rm --yes "$next.sha256" >/dev/null 2>&1 || true
-    mtp put "$binary" "$next" --verify
-    mtp put "$scratch/paperdrop.app.sha256" "$next.sha256" --verify
-    # Update the checksum first: an interrupted activation fails closed.
-    mtp mv "$next.sha256" "$active.sha256" --replace
-    mtp mv "$next" "$active" --replace
-    mtp get "$active" "$scratch/activated-app"
-    activated_digest=$(digest "$scratch/activated-app")
-    [[ ${activated_digest%% *} == "${binary_digest%% *}" ]]
-    replace_remote "$bundle/bin/run.sh" "$extension/bin/run.sh"
-    replace_remote "$bundle/bin/status.sh" "$extension/bin/status.sh"
-    replace_remote "$bundle/menu.json" "$extension/menu.json"
-    echo 'UI updated. The previous UI and original diagnostic binary were retained.'
+    sync_support_file "$bundle/bin/run.sh" "$extension/bin/run.sh" "$bin_names"
+    sync_support_file "$bundle/bin/status.sh" "$extension/bin/status.sh" "$bin_names"
+    sync_support_file "$bundle/menu.json" "$extension/menu.json" "$menu_names"
+    echo 'PaperDrop UI and KUAL files verified.'
 elif [[ $1 == rollback ]]; then
-    active=$extension/bin/paperdrop.app
-    previous=$extension/bin/paperdrop.app.previous
-    rolled_back=$extension/bin/paperdrop.app.rolled-back
-    mtp get "$previous" "$scratch/rollback-app"
-    mtp get "$previous.sha256" "$scratch/rollback-app.sha256"
-    rollback_digest=$(digest "$scratch/rollback-app")
-    expected_rollback=$(cat "$scratch/rollback-app.sha256")
-    if [[ ! $expected_rollback =~ ^[0-9a-f]{64}$ || ${rollback_digest%% *} != "$expected_rollback" ]]; then
-        echo 'The retained UI binary does not match its checksum; rollback refused.' >&2
+    download_pair "$previous" "$scratch/rollback"
+    if ! verify_pair "$scratch/rollback"; then
+        echo 'The previous UI binary does not match its checksum; rollback refused.' >&2
         exit 1
     fi
-    mtp get "$active" "$scratch/replaced-app"
-    mtp get "$active.sha256" "$scratch/replaced-app.sha256"
-    replaced_digest=$(digest "$scratch/replaced-app")
-    expected_replaced=$(cat "$scratch/replaced-app.sha256")
-    if [[ ! $expected_replaced =~ ^[0-9a-f]{64}$ || ${replaced_digest%% *} != "$expected_replaced" ]]; then
-        echo 'The active UI binary does not match its checksum; rollback refused.' >&2
-        exit 1
+    fallback=
+    if [[ $active_state == verified ]]; then
+        if cmp -s "$scratch/current.sha256" "$scratch/rollback.sha256"; then
+            echo 'The previous UI is already active and verified.'
+            exit 0
+        fi
+        upload_pair "$scratch/current" "$active.rolled-back"
+        fallback=$scratch/current
     fi
-    replace_remote "$scratch/replaced-app" "$rolled_back"
-    replace_remote "$scratch/replaced-app.sha256" "$rolled_back.sha256"
-    replace_remote "$scratch/rollback-app" "$active"
-    replace_remote "$scratch/rollback-app.sha256" "$active.sha256"
-    mtp get "$active" "$scratch/restored-app"
-    restored_digest=$(digest "$scratch/restored-app")
-    [[ ${restored_digest%% *} == "$expected_rollback" ]]
-    echo 'Previous UI restored. All diagnostic, previous, and replaced UI binaries remain available.'
+    activate_ui "$scratch/rollback" "$fallback"
+    echo 'Previous UI restored and verified.'
 else
     data=/paperdrop
     mtp get "$data/latest-run.txt" "$scratch/latest-run.txt"

@@ -68,7 +68,7 @@ nix develop path:. -c bash scripts/deploy.sh update "$kindle_usb_location"
 nix develop path:. -c bash scripts/deploy.sh rollback "$kindle_usb_location"
 ```
 
-The update verifies the ARM executable and unchanged helper hashes, validates the installed binary, retains a rollback copy, and verifies activation. An interrupted activation fails closed through the launcher checksum. Rollback validates the retained copy before restoring it. These scripts have passed static shell validation; their update/rollback operations still require on-device acceptance.
+The update verifies the ARM executable, pinned local helper artifacts, and the installed checksum. It retains a rollback pair before replacing the UI and verifies the installed pair by reading it back. A matching UI and matching launcher files are skipped. If activation fails, the script attempts to restore the previous pair. Use `rollback` if an interruption leaves the active pair incomplete or invalid.
 
 Unplug USB and select **PaperDrop → Launch PaperDrop** in KUAL. The existing **Check capabilities**, timed diagnostic receive, recovery, and status entries remain available. After EXIT, reconnect USB, confirm the current location, and fetch the latest report:
 

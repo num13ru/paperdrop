@@ -47,9 +47,9 @@ nix develop path:. -c bash scripts/deploy.sh update "$kindle_usb_location"
 nix develop path:. -c bash scripts/deploy.sh rollback "$kindle_usb_location"
 ```
 
-Update verifies the current UI checksum, or bootstraps from the diagnostic slot on the first UI update. It retains `paperdrop.app.previous`, uploads and verifies `paperdrop.app.next`, activates the checksum before the binary, downloads the active result for verification, and then updates the launcher and menu. The diagnostic `paperdrop` binary is not replaced.
+Update verifies the current UI checksum or uses the verified diagnostic pair to bootstrap the UI slot. It retains a verified copy at `paperdrop.app.previous`, uploads the checksum and binary with MTP verification, and reads back the active pair. It updates changed launcher and menu files after verifying the active UI. The diagnostic `paperdrop` binary stays in its original slot.
 
-Rollback verifies `paperdrop.app.previous`, retains the replaced UI as `paperdrop.app.rolled-back`, restores the previous pair, and verifies the restored binary. These operations are implemented and statically checked but have not yet been exercised on the Kindle.
+Rollback verifies `paperdrop.app.previous`, saves the active UI as `paperdrop.app.rolled-back` when its checksum is valid, and restores and verifies the previous pair. It can recover an incomplete activation using the retained pair.
 
 ## Hardware acceptance boundary
 
