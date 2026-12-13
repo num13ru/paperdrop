@@ -6,7 +6,7 @@ rust-version = "1.97"
 publish = false
 
 [workspace]
-members = ["radio"]
+members = ["radio", "kindle-ui"]
 
 [dependencies]
 owly-airdrop = { path = "vendor/owly-airdrop", features = ["mdns"] }
