@@ -37,7 +37,7 @@ impl Tun {
         let file = OpenOptions::new()
             .read(true)
             .write(true)
-            .custom_flags(libc::O_CLOEXEC)
+            .custom_flags(libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open("/dev/net/tun")?;
         // SAFETY: ifreq is initialized, the name is bounded/NUL terminated, and
         // TUNSETIFF reads and writes exactly the kernel-defined request structure.
@@ -89,14 +89,23 @@ impl Tun {
             &["-6", "addr", "add", &format!("{address}/64"), "dev", NAME],
         )
     }
+    pub fn duplicate(&self) -> io::Result<File> {
+        self.control
+            .as_ref()
+            .ok_or_else(|| io::Error::other("TUN controller is closed"))?
+            .try_clone()
+    }
     pub fn close(mut self) -> io::Result<()> {
         self.control.take();
-        if std::path::Path::new("/sys/class/net/paperdrop0").exists() {
-            return Err(io::Error::other(
-                "paperdrop0 still has another attached owner",
-            ));
+        for _ in 0..40 {
+            if !std::path::Path::new("/sys/class/net/paperdrop0").exists() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
-        Ok(())
+        Err(io::Error::other(
+            "paperdrop0 still has another attached owner",
+        ))
     }
 }
 

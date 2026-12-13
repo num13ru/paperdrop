@@ -39,6 +39,9 @@ pub struct Options {
     pub allow_ap_channel: bool,
     pub bootstrap_tx: bool,
     pub tun: Option<String>,
+    /// An owned duplicate of the controller's attached single-queue TUN.
+    /// Supplying it avoids a second TUNSETIFF attachment, which returns EBUSY.
+    pub tun_fd: Option<File>,
     pub monitor: String,
     /// Set by the application to request an orderly transport stop.
     pub stop: Option<tokio::sync::oneshot::Receiver<()>>,
@@ -386,7 +389,12 @@ struct TunRead {
     addresses: Option<(Ipv6Addr, Ipv6Addr)>,
 }
 impl Tun {
-    fn attach_existing(name: &str, source: MacAddr, stats: SharedIo) -> io::Result<Self> {
+    fn attach_existing(
+        name: &str,
+        source: MacAddr,
+        stats: SharedIo,
+        attached: Option<File>,
+    ) -> io::Result<Self> {
         interface(name)?;
         let flags = fs::read_to_string(format!("/sys/class/net/{name}/tun_flags"))?;
         let flags = u32::from_str_radix(flags.trim().trim_start_matches("0x"), 16)
@@ -415,22 +423,28 @@ impl Tun {
         {
             return Err(invalid("TUN lacks the expected EUI-64 link-local address"));
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
-            .open("/dev/net/tun")?;
-        // SAFETY: ifreq is initialized, its name is bounded and NUL-terminated;
-        // TUNSETIFF reads/writes exactly this kernel-defined request structure.
-        let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
-        for (out, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
-            *out = byte as libc::c_char;
-        }
-        request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
-        // SAFETY: the initialized ifreq remains valid and writable for TUNSETIFF.
-        if unsafe { libc::ioctl(file.as_raw_fd(), 0x400454ca as _, &mut request) } < 0 {
-            return Err(io::Error::last_os_error());
-        }
+        let file = match attached {
+            Some(file) => file,
+            None => {
+                let file = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+                    .open("/dev/net/tun")?;
+                // SAFETY: ifreq is initialized, its name is bounded and NUL-terminated;
+                // TUNSETIFF reads/writes exactly this kernel-defined request structure.
+                let mut request: libc::ifreq = unsafe { std::mem::zeroed() };
+                for (out, byte) in request.ifr_name.iter_mut().zip(name.bytes()) {
+                    *out = byte as libc::c_char;
+                }
+                request.ifr_ifru.ifru_flags = (libc::IFF_TUN | libc::IFF_NO_PI) as libc::c_short;
+                // SAFETY: the initialized ifreq remains valid and writable for TUNSETIFF.
+                if unsafe { libc::ioctl(file.as_raw_fd(), 0x400454ca as _, &mut request) } < 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                file
+            }
+        };
         Ok(Self {
             fd: register(file)?,
             buffer: vec![0; 65536],
@@ -714,9 +728,11 @@ pub async fn run(mut options: Options) -> io::Result<()> {
         .as_deref()
         .ok_or_else(|| invalid("full lab requires --tun EXISTING_TUN"))?
         .to_owned();
-    let data = DataRx::open(&options.monitor)?;
+    let data = DataRx::open(&options.monitor)
+        .map_err(|error| io::Error::new(error.kind(), format!("data RX open: {error}")))?;
     let (failure_tx, mut failure_rx) = watch::channel(None);
-    let (tx, worker) = TxPipe::start(&options, failure_tx.clone())?;
+    let (tx, worker) = TxPipe::start(&options, failure_tx.clone())
+        .map_err(|error| io::Error::new(error.kind(), format!("TX pipe open: {error}")))?;
     let (frames_tx, frames_rx) = mpsc::channel(32);
     if let Some(first) = first {
         io_stats.lock().unwrap().actions += 1;
@@ -767,7 +783,8 @@ pub async fn run(mut options: Options) -> io::Result<()> {
     let source = options.source;
     let air_failure = failure_rx.clone();
     let tun_stats = io_stats.clone();
-    let running = driver::spawn(
+    let tun_fd = options.tun_fd.take();
+    let running = match driver::spawn(
         cfg,
         move || {
             Ok((
@@ -776,11 +793,24 @@ pub async fn run(mut options: Options) -> io::Result<()> {
                     tx,
                     failure: air_failure,
                 },
-                Tun::attach_existing(&tun, source, tun_stats)?,
+                Tun::attach_existing(&tun, source, tun_stats, tun_fd)?,
             ))
         },
         peers,
-    )?;
+    ) {
+        Ok(running) => running,
+        Err(error) => {
+            action_task.abort();
+            data_task.abort();
+            let _ = action_task.await;
+            let _ = data_task.await;
+            let _ = worker.finish(false);
+            return Err(io::Error::new(
+                error.kind(),
+                format!("AWDL/TUN startup: {error}"),
+            ));
+        }
+    };
     let mut node_failed = running.failed();
     if let Some(ready) = options.ready.take() {
         let _ = ready.send(());
@@ -822,6 +852,8 @@ pub async fn run(mut options: Options) -> io::Result<()> {
     running.stop();
     action_task.abort();
     data_task.abort();
+    let _ = action_task.await;
+    let _ = data_task.await;
     let stats = worker.finish(false)?;
     println!("event=tx_summary stats={stats:?} queue_acceptance_only=true");
     println!("event=io_summary stats={:?}", *io_stats.lock().unwrap());
@@ -839,7 +871,7 @@ async fn check_tun(options: Options) -> io::Result<()> {
         .as_deref()
         .ok_or_else(|| invalid("TUN check requires --tun EXISTING_TUN"))?;
     let stats: SharedIo = Arc::new(Mutex::new(IoStats::default()));
-    let mut tun = Tun::attach_existing(name, options.source, stats.clone())?;
+    let mut tun = Tun::attach_existing(name, options.source, stats.clone(), None)?;
     let deadline = tokio::time::sleep(Duration::from_secs(options.seconds));
     tokio::pin!(deadline);
     println!(

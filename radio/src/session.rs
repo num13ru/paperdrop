@@ -229,9 +229,7 @@ impl NativeSession {
         self.snapshot.manager_may_be_paused = true;
         self.save()?;
         signal(pid, libc::SIGSTOP)?;
-        if process_state(pid)? != 'T' {
-            return Err(io::Error::other("could not pause wifid"));
-        }
+        wait_for_wifid_stop(pid, self.snapshot.wifid_start.unwrap())?;
         self.snapshot.radio_armed = true;
         self.save()?;
         run("wpa_cli", &["-i", "wlan0", "disconnect"])?;
@@ -309,6 +307,13 @@ impl NativeSession {
         channel.wait_ready()?;
         self.channel = Some(channel);
         Ok(())
+    }
+
+    pub fn transport_tun(&self) -> io::Result<std::fs::File> {
+        self.tun
+            .as_ref()
+            .ok_or_else(|| io::Error::other("native session has no TUN"))?
+            .duplicate()
     }
 
     pub fn check(&self) -> io::Result<()> {
@@ -426,7 +431,10 @@ impl NativeSession {
                 "radio recovery had {} failed step(s); marker retained",
                 errors.len()
             );
-            let _ = fs::write(RECOVERY, format!("{message}\n"));
+            for error in &errors {
+                eprintln!("radio recovery: {error}");
+            }
+            let _ = fs::write(RECOVERY, format!("{message}\n{}\n", errors.join("\n")));
             Err(io::Error::other(message))
         }
     }
@@ -458,6 +466,60 @@ fn mark_incomplete_recovery() {
 }
 
 fn preflight() -> io::Result<()> {
+    verify_payload_identity()?;
+    for path in [
+        "/sys/class/net/paperdrop0",
+        "/sys/class/net/radiotap0",
+        "/sys/module/kodrop_rx_probe",
+        "/sys/module/kodrop_tx_probe",
+    ] {
+        if Path::new(path).exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                "native radio resource is already active",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Remove helpers left by an interrupted session after verifying that all
+/// interfaces and manager/radio state have already been restored.
+pub fn recover_leftover() -> io::Result<()> {
+    require_root()?;
+    if !Path::new(RECOVERY).is_file() {
+        return Err(invalid("radio recovery marker is absent"));
+    }
+    verify_payload_identity()?;
+    let rx_loaded = Path::new("/sys/module/kodrop_rx_probe").exists();
+    let unexpected = [
+        "/sys/class/net/paperdrop0",
+        "/sys/class/net/radiotap0",
+        LOCK,
+    ]
+    .into_iter()
+    .any(|path| Path::new(path).exists());
+    if !rx_loaded || unexpected {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "leftover state does not match the helper-only recovery case",
+        ));
+    }
+    let wifid = find_wifid()?;
+    if process_state(wifid)? == 'T' {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "wifid is paused; refusing helper-only recovery",
+        ));
+    }
+    if Path::new("/sys/module/kodrop_tx_probe").exists() {
+        unload_module("kodrop_tx_probe")?;
+    }
+    unload_module("kodrop_rx_probe")?;
+    fs::remove_file(RECOVERY)
+}
+
+fn verify_payload_identity() -> io::Result<()> {
     if fs::read_to_string("/proc/sys/kernel/osrelease")?.trim() != "5.15.41-lab126" {
         return Err(invalid("unsupported running kernel"));
     }
@@ -475,19 +537,6 @@ fn preflight() -> io::Result<()> {
         let digest = String::from_utf8_lossy(&actual.stdout);
         if !actual.status.success() || digest.split_whitespace().next() != Some(expected) {
             return Err(invalid("native radio payload hash mismatch"));
-        }
-    }
-    for path in [
-        "/sys/class/net/paperdrop0",
-        "/sys/class/net/radiotap0",
-        "/sys/module/kodrop_rx_probe",
-        "/sys/module/kodrop_tx_probe",
-    ] {
-        if Path::new(path).exists() {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                "native radio resource is already active",
-            ));
         }
     }
     Ok(())
@@ -570,6 +619,25 @@ fn run(program: &str, arguments: &[&str]) -> io::Result<()> {
     } else {
         Err(io::Error::other(format!("{program} exited with {status}")))
     }
+}
+fn unload_module(name: &str) -> io::Result<()> {
+    let path = Path::new("/sys/module").join(name);
+    let mut last_error = None;
+    for attempt in 0..4 {
+        if !path.exists() {
+            return Ok(());
+        }
+        if let Err(error) = run("rmmod", &[name]) {
+            last_error = Some(error);
+        }
+        if !path.exists() {
+            return Ok(());
+        }
+        if attempt != 3 {
+            thread::sleep(Duration::from_millis(250));
+        }
+    }
+    Err(last_error.unwrap_or_else(|| io::Error::other(format!("{name} remains loaded"))))
 }
 fn command_output(program: &str, arguments: &[&str]) -> io::Result<String> {
     let output = Command::new("timeout")
@@ -671,6 +739,22 @@ fn process_state(pid: u32) -> io::Result<char> {
 fn process_matches(pid: u32, start: u64) -> bool {
     process_start(pid).is_ok_and(|actual| actual == start)
 }
+fn wait_for_wifid_stop(pid: u32, start: u64) -> io::Result<()> {
+    let mut observed = '?';
+    for _ in 0..40 {
+        if !process_matches(pid, start) {
+            return Err(io::Error::other("wifid identity changed while pausing"));
+        }
+        observed = process_state(pid)?;
+        if observed == 'T' {
+            return Ok(());
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+    Err(io::Error::other(format!(
+        "could not pause wifid within one second (state {observed})"
+    )))
+}
 fn signal(pid: u32, number: i32) -> io::Result<()> {
     // SAFETY: kill does not access Rust memory; callers validate process identity.
     if unsafe { libc::kill(pid as i32, number) } == 0 {
@@ -692,19 +776,17 @@ fn uptime() -> io::Result<u64> {
 
 fn restore(state: &Path, snapshot: &mut Snapshot, tun: Option<Tun>) -> Vec<String> {
     let mut errors = Vec::new();
-    fn attempt(errors: &mut Vec<String>, name: &str, result: io::Result<()>) {
-        if let Err(error) = result {
-            errors.push(format!("{name}: {error}"));
+    fn attempt(errors: &mut Vec<String>, name: &str, result: io::Result<()>) -> bool {
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                errors.push(format!("{name}: {error}"));
+                false
+            }
         }
     }
-    if snapshot.rx_may_be_loaded && Path::new("/sys/module/kodrop_rx_probe").exists() {
-        attempt(&mut errors, "rx_unload", run("rmmod", &["kodrop_rx_probe"]));
-    }
-    snapshot.rx_may_be_loaded = false;
-    if snapshot.tx_may_be_loaded && Path::new("/sys/module/kodrop_tx_probe").exists() {
-        attempt(&mut errors, "tx_unload", run("rmmod", &["kodrop_tx_probe"]));
-    }
-    snapshot.tx_may_be_loaded = false;
+    // Close the controller's descriptor before unloading either helper. The
+    // device can release TUN and character-device owners just after close(2).
     if let Some(tun) = tun {
         attempt(&mut errors, "tun_close", tun.close());
     } else if snapshot.tun_may_exist && Path::new("/sys/class/net/paperdrop0").exists() {
@@ -720,10 +802,22 @@ fn restore(state: &Path, snapshot: &mut Snapshot, tun: Option<Tun>) -> Vec<Strin
             errors.push("tun_remove: ownership marker mismatch".into());
         }
     }
-    snapshot.tun_may_exist = false;
+    snapshot.tun_may_exist = Path::new("/sys/class/net/paperdrop0").exists();
+    if snapshot.tx_may_be_loaded {
+        if Path::new("/sys/module/kodrop_tx_probe").exists() {
+            attempt(&mut errors, "tx_unload", unload_module("kodrop_tx_probe"));
+        }
+        snapshot.tx_may_be_loaded = Path::new("/sys/module/kodrop_tx_probe").exists();
+    }
+    if snapshot.rx_may_be_loaded {
+        if Path::new("/sys/module/kodrop_rx_probe").exists() {
+            attempt(&mut errors, "rx_unload", unload_module("kodrop_rx_probe"));
+        }
+        snapshot.rx_may_be_loaded = Path::new("/sys/module/kodrop_rx_probe").exists();
+    }
     if snapshot.radio_armed {
         let channel = snapshot.original_channel.to_string();
-        attempt(
+        let monitor_off = attempt(
             &mut errors,
             "monitor_off",
             run(
@@ -731,8 +825,8 @@ fn restore(state: &Path, snapshot: &mut Snapshot, tun: Option<Tun>) -> Vec<Strin
                 &["wlan0", "driver", &format!("MONITOR 0 {channel} 20 0")],
             ),
         );
-        attempt(&mut errors, "radio_up", run("ifconfig", &["wlan0", "up"]));
-        snapshot.radio_armed = false;
+        let radio_up = attempt(&mut errors, "radio_up", run("ifconfig", &["wlan0", "up"]));
+        snapshot.radio_armed = !(monitor_off && radio_up);
     }
     if snapshot.manager_may_be_paused {
         if let (Some(pid), Some(start)) = (snapshot.wifid_pid, snapshot.wifid_start) {
@@ -797,11 +891,12 @@ fn restore(state: &Path, snapshot: &mut Snapshot, tun: Option<Tun>) -> Vec<Strin
             errors.push(format!("session_lock: {error}"));
         }
     }
-    let _ = atomic_write(&state.join("cleaned"), b"recovery_attempted=1\n");
     let _ = atomic_write(
         &state.join("recovery_errors"),
         format!("count={}\n", errors.len()).as_bytes(),
     );
+    // Publish completion last: waiters may immediately read recovery_errors.
+    let _ = atomic_write(&state.join("cleaned"), b"recovery_attempted=1\n");
     errors
 }
 
@@ -872,9 +967,16 @@ fn recover_detached(state: &Path, snapshot: Snapshot) -> io::Result<()> {
         let _ = fs::remove_file(RECOVERY);
         Ok(())
     } else {
+        for error in &errors {
+            eprintln!("detached radio recovery: {error}");
+        }
         let _ = fs::write(
             RECOVERY,
-            format!("detached recovery errors={}\n", errors.len()),
+            format!(
+                "detached recovery errors={}\n{}\n",
+                errors.len(),
+                errors.join("\n")
+            ),
         );
         Err(io::Error::other(format!(
             "detached recovery had {} errors",
@@ -927,5 +1029,19 @@ mod tests {
         let end = stat.rfind(')').unwrap();
         let fields: Vec<_> = stat[end + 1..].split_whitespace().collect();
         assert_eq!(fields.get(19).unwrap(), &"456");
+    }
+    #[test]
+    fn stop_wait_observes_a_real_child_transition() {
+        let mut child = Command::new("sleep").arg("5").spawn().unwrap();
+        let pid = child.id();
+        let result = (|| {
+            let start = process_start(pid)?;
+            signal(pid, libc::SIGSTOP)?;
+            wait_for_wifid_stop(pid, start)
+        })();
+        let _ = signal(pid, libc::SIGCONT);
+        let _ = child.kill();
+        let _ = child.wait();
+        result.unwrap();
     }
 }

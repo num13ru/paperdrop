@@ -180,13 +180,18 @@ pub struct RadioSession {
 
 impl RadioSession {
     pub async fn wait(&mut self) -> io::Result<()> {
-        let Some(task) = self.task.take() else {
+        let Some(task) = self.task.as_mut() else {
             return Ok(());
         };
-        match task.await {
+        // Awaiting by mutable reference keeps the handle in self if select!
+        // cancels this future. Otherwise stop() could detach a live transport
+        // and let radio cleanup race its still-open descriptors.
+        let result = match task.await {
             Ok(result) => result,
             Err(error) => Err(io::Error::other(format!("radio task failed: {error}"))),
-        }
+        };
+        self.task = None;
+        result
     }
 
     pub async fn stop(mut self) -> io::Result<()> {
@@ -201,7 +206,10 @@ impl RadioSession {
 /// native session controller. This function itself performs no module loading,
 /// monitor-mode change, channel request, or radio restoration.
 #[cfg(target_os = "linux")]
-pub async fn start_pw6(config: &Config) -> Result<RadioSession, Blocked> {
+pub async fn start_pw6(
+    config: &Config,
+    native: Option<&NativeSession>,
+) -> Result<RadioSession, Blocked> {
     match recovery_pending() {
         Ok(true) => {
             return Err(Blocked {
@@ -231,6 +239,16 @@ pub async fn start_pw6(config: &Config) -> Result<RadioSession, Blocked> {
             reason: Unavailable::InvalidDeviceState,
             detail: "could not read a valid wlan0 MAC address".into(),
         })?;
+    let tun_fd = native
+        .ok_or_else(|| Blocked {
+            reason: Unavailable::InvalidDeviceState,
+            detail: "native transport has no prepared session".into(),
+        })?
+        .transport_tun()
+        .map_err(|error| Blocked {
+            reason: Unavailable::InvalidDeviceState,
+            detail: format!("could not duplicate the owned TUN descriptor: {error}"),
+        })?;
     let (stop, stopped) = oneshot::channel();
     let (ready, readiness) = oneshot::channel();
     let seconds = config.receive_seconds + 5;
@@ -247,6 +265,7 @@ pub async fn start_pw6(config: &Config) -> Result<RadioSession, Blocked> {
         allow_ap_channel: false,
         bootstrap_tx: true,
         tun: Some("paperdrop0".into()),
+        tun_fd: Some(tun_fd),
         monitor: "radiotap0".into(),
         stop: Some(stopped),
         ready: Some(ready),
@@ -271,7 +290,10 @@ pub async fn start_pw6(config: &Config) -> Result<RadioSession, Blocked> {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub async fn start_pw6(_config: &Config) -> Result<RadioSession, Blocked> {
+pub async fn start_pw6(
+    _config: &Config,
+    _native: Option<&NativeSession>,
+) -> Result<RadioSession, Blocked> {
     Err(Blocked {
         reason: Unavailable::UnsupportedOperation,
         detail: "the native radio backend requires Linux".into(),
@@ -310,6 +332,11 @@ pub struct Doctor {
     pub destination_available_bytes: Option<u64>,
     pub recovery_required: Option<bool>,
     pub recovery_check_error: Option<String>,
+    pub paperdrop_tun_present: bool,
+    pub radiotap_present: bool,
+    pub rx_helper_loaded: bool,
+    pub tx_helper_loaded: bool,
+    pub radio_session_lock_present: bool,
 }
 
 pub fn doctor(destination: &Path) -> Doctor {
@@ -379,10 +406,40 @@ pub fn doctor(destination: &Path) -> Doctor {
         destination_available_bytes: free_bytes(destination).ok(),
         recovery_required: recovery.ok(),
         recovery_check_error,
+        paperdrop_tun_present: Path::new("/sys/class/net/paperdrop0").exists(),
+        radiotap_present: Path::new("/sys/class/net/radiotap0").exists(),
+        rx_helper_loaded: Path::new("/sys/module/kodrop_rx_probe").exists(),
+        tx_helper_loaded: Path::new("/sys/module/kodrop_tx_probe").exists(),
+        radio_session_lock_present: Path::new("/dev/shm/paperdrop/session-lock").exists(),
     }
 }
 
 pub(crate) fn free_bytes(path: &Path) -> io::Result<u64> {
     let info = statvfs(path)?;
     Ok(info.f_bavail.saturating_mul(info.f_frsize))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancelled_wait_retains_the_transport_for_stop() {
+        let (stop, stopped) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            let _ = stopped.await;
+            Ok(())
+        });
+        let mut session = RadioSession {
+            stop: Some(stop),
+            task: Some(task),
+        };
+        tokio::select! {
+            biased;
+            result = session.wait() => panic!("transport stopped before requested: {result:?}"),
+            _ = tokio::task::yield_now() => {}
+        }
+        assert!(session.task.is_some());
+        session.stop().await.unwrap();
+    }
 }

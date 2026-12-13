@@ -25,6 +25,18 @@ async fn main() -> ExitCode {
             }
         };
     }
+    #[cfg(target_os = "linux")]
+    if let [command] = args.as_slice()
+        && command == "__paperdrop-radio-recover"
+    {
+        return match paperdrop_radio::session::recover_leftover() {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("paperdrop radio recovery: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     let (path, command) = match args.as_slice() {
         [command] => (None, command),
         [flag, path, command] if flag == "--config" => (Some(Path::new(path)), command),
@@ -93,7 +105,7 @@ async fn run(command: &str, config: &Config) -> io::Result<ExitCode> {
         "receive" => {
             event(json!({"event": "checking_capabilities"}))?;
             let native = radio::prepare_native(config)?;
-            let mut transport = match radio::start_pw6(config).await {
+            let mut transport = match radio::start_pw6(config, native.as_ref()).await {
                 Err(blocked) => {
                     event(json!({"event": "blocked", "radio": blocked}))?;
                     return Ok(ExitCode::FAILURE);
