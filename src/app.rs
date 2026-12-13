@@ -30,6 +30,19 @@ pub struct OfferedFile {
     pub size: Option<u64>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ConflictPolicy {
+    KeepBoth,
+    ReplaceExisting,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FileConflict {
+    pub name: String,
+    pub keep_both_name: String,
+    pub replaceable: bool,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct IncomingTransfer {
     pub id: u64,
@@ -38,6 +51,13 @@ pub struct IncomingTransfer {
     pub total_bytes: Option<u64>,
     pub acceptable: bool,
     pub rejection_reason: Option<String>,
+    pub conflicts: Vec<FileConflict>,
+}
+
+impl IncomingTransfer {
+    pub(crate) fn can_replace(&self) -> bool {
+        self.conflicts.iter().any(|conflict| conflict.replaceable)
+    }
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -81,6 +101,7 @@ pub enum AppEvent {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum UiAction {
     Accept(u64),
+    Resolve(u64, ConflictPolicy),
     Decline(u64),
     Exit { cancel_transfer: bool },
 }
@@ -88,6 +109,8 @@ pub enum UiAction {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Control {
     Accept,
+    KeepBoth,
+    ReplaceExisting,
     Decline,
     Exit,
     ContinueReceiving,
@@ -106,6 +129,7 @@ pub struct Layout {
     pub progress: Rect,
     pub decline: Rect,
     pub accept: Rect,
+    pub keep_both: Rect,
     pub continue_receiving: Rect,
     pub cancel_and_exit: Rect,
     pub exit: Rect,
@@ -151,6 +175,12 @@ impl Layout {
                 width: action_width,
                 height: footer_height,
             },
+            keep_both: Rect {
+                x: margin,
+                y: action_y.saturating_sub(footer_height + 20),
+                width: exit.width,
+                height: footer_height,
+            },
             continue_receiving: Rect {
                 x: margin,
                 y: action_y.saturating_sub(footer_height + 20),
@@ -170,6 +200,8 @@ impl Layout {
     pub(crate) fn button_rect(self, control: Control) -> Rect {
         match control {
             Control::Accept => self.accept,
+            Control::KeepBoth => self.keep_both,
+            Control::ReplaceExisting => self.accept,
             Control::Decline => self.decline,
             Control::Exit => self.exit,
             Control::ContinueReceiving => self.continue_receiving,
@@ -195,13 +227,16 @@ impl Layout {
             if contains(self.decline, point) {
                 return Some(Control::Decline);
             }
-            if app
-                .incoming
-                .as_ref()
-                .is_some_and(|incoming| incoming.acceptable)
-                && contains(self.accept, point)
-            {
-                return Some(Control::Accept);
+            if let Some(incoming) = app.incoming.as_ref().filter(|incoming| incoming.acceptable) {
+                if incoming.conflicts.is_empty() && contains(self.accept, point) {
+                    return Some(Control::Accept);
+                }
+                if !incoming.conflicts.is_empty() && contains(self.keep_both, point) {
+                    return Some(Control::KeepBoth);
+                }
+                if incoming.can_replace() && contains(self.accept, point) {
+                    return Some(Control::ReplaceExisting);
+                }
             }
         }
         (app.phase != Phase::Stopping && app.phase != Phase::Exited && contains(self.exit, point))
@@ -423,7 +458,7 @@ impl App {
 
     fn activate(&mut self, control: Control) -> Option<UiAction> {
         match control {
-            Control::Accept => {
+            Control::Accept | Control::KeepBoth | Control::ReplaceExisting => {
                 let incoming = self.incoming.as_ref()?;
                 if !incoming.acceptable || self.answered.is_some() {
                     return None;
@@ -431,7 +466,13 @@ impl App {
                 let id = incoming.id;
                 self.answered = Some(true);
                 self.invalidate_touch();
-                Some(UiAction::Accept(id))
+                Some(match control {
+                    Control::KeepBoth => UiAction::Resolve(id, ConflictPolicy::KeepBoth),
+                    Control::ReplaceExisting => {
+                        UiAction::Resolve(id, ConflictPolicy::ReplaceExisting)
+                    }
+                    _ => UiAction::Accept(id),
+                })
             }
             Control::Decline => {
                 let incoming = self.incoming.as_ref()?;
@@ -514,6 +555,7 @@ mod tests {
             total_bytes: Some(1000),
             acceptable: true,
             rejection_reason: None,
+            conflicts: Vec::new(),
         }
     }
 
@@ -644,6 +686,46 @@ mod tests {
             Some(UiAction::Decline(11))
         );
         assert_eq!(app.tick(now + RESPONSE_TIMEOUT * 2), None);
+    }
+
+    #[test]
+    fn conflict_dialog_routes_policy_decline_and_exit() {
+        let layout = Layout::new(1272, 1696);
+        let mut offer = incoming(21);
+        offer.conflicts.push(FileConflict {
+            name: "book.epub".into(),
+            keep_both_name: "book (1).epub".into(),
+            replaceable: true,
+        });
+        for (rect, action) in [
+            (
+                layout.keep_both,
+                UiAction::Resolve(21, ConflictPolicy::KeepBoth),
+            ),
+            (
+                layout.accept,
+                UiAction::Resolve(21, ConflictPolicy::ReplaceExisting),
+            ),
+            (layout.decline, UiAction::Decline(21)),
+            (
+                layout.exit,
+                UiAction::Exit {
+                    cancel_transfer: true,
+                },
+            ),
+        ] {
+            let mut app = discoverable();
+            app.apply(AppEvent::Incoming(offer.clone()), Instant::now());
+            assert_eq!(tap(&mut app, rect), Some(action));
+        }
+        offer.conflicts[0].replaceable = false;
+        let mut app = discoverable();
+        app.apply(AppEvent::Incoming(offer), Instant::now());
+        assert_eq!(tap(&mut app, layout.accept), None);
+        assert_eq!(
+            tap(&mut app, layout.keep_both),
+            Some(UiAction::Resolve(21, ConflictPolicy::KeepBoth))
+        );
     }
 
     #[test]

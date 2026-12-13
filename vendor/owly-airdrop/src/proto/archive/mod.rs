@@ -21,6 +21,7 @@ pub enum Error {
     Extract(extract::Error),
     /// The body ended before the archive's trailer.
     Truncated,
+    TrailingData,
 }
 
 impl fmt::Display for Error {
@@ -30,6 +31,7 @@ impl fmt::Display for Error {
             Error::Cpio(e) => e.fmt(f),
             Error::Extract(e) => e.fmt(f),
             Error::Truncated => f.write_str("archive truncated"),
+            Error::TrailingData => f.write_str("unexpected data after archive trailer"),
         }
     }
 }
@@ -166,6 +168,39 @@ impl Unpacker {
     /// Called when the body has ended.
     pub fn finish(&self) -> Result<(), Error> {
         if self.cpio.is_done() {
+            Ok(())
+        } else {
+            Err(Error::Truncated)
+        }
+    }
+
+    /// Validate the compression footer and any zero padding after the CPIO trailer.
+    pub(crate) fn validate_tail(&mut self, input: &[u8]) -> Result<usize, Error> {
+        debug_assert!(self.is_complete());
+        let mut consumed = 0;
+        loop {
+            if self.block[self.block_pos..self.block_len]
+                .iter()
+                .any(|&byte| byte != 0)
+            {
+                return Err(Error::TrailingData);
+            }
+            let progress = self.decoder.decode(&input[consumed..], &mut self.block)?;
+            self.block_pos = 0;
+            self.block_len = progress.produced;
+            self.decoded += progress.produced as u64;
+            if self.decoded > self.max_decoded {
+                return Err(extract::Error::TooLarge.into());
+            }
+            consumed += progress.consumed;
+            if progress.consumed == 0 && progress.produced == 0 {
+                return Ok(consumed);
+            }
+        }
+    }
+
+    pub(crate) fn finish_validated(&self) -> Result<(), Error> {
+        if self.is_complete() && self.decoder.at_boundary() {
             Ok(())
         } else {
             Err(Error::Truncated)

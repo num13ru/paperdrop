@@ -277,6 +277,36 @@ impl Renderer {
         let sender = format!("From: {}", incoming.sender);
         self.paragraph(canvas, &sender, content, y, body, 2)?;
         y += u32::from(body * 2 + 34);
+        let pressed = app.pressed_control();
+        self.button(
+            canvas,
+            layout.button_rect(Control::Decline),
+            "DECLINE",
+            pressed == Some(Control::Decline),
+            body,
+        )?;
+        if !incoming.conflicts.is_empty() {
+            self.conflicts(canvas, incoming, content, y, body, small)?;
+            self.button(
+                canvas,
+                layout.button_rect(Control::KeepBoth),
+                "KEEP BOTH",
+                pressed == Some(Control::KeepBoth),
+                body,
+            )?;
+            if incoming.can_replace() {
+                let replace_size =
+                    small.min((layout.accept.width.saturating_sub(24) / 10).max(1) as u16);
+                self.button(
+                    canvas,
+                    layout.button_rect(Control::ReplaceExisting),
+                    "REPLACE EXISTING",
+                    pressed == Some(Control::ReplaceExisting),
+                    replace_size,
+                )?;
+            }
+            return Ok(());
+        }
         let names = incoming
             .files
             .iter()
@@ -315,14 +345,6 @@ impl Renderer {
                 2,
             )?;
         }
-        let pressed = app.pressed_control();
-        self.button(
-            canvas,
-            layout.button_rect(Control::Decline),
-            "DECLINE",
-            pressed == Some(Control::Decline),
-            body,
-        )?;
         self.button(
             canvas,
             layout.button_rect(Control::Accept),
@@ -334,6 +356,57 @@ impl Renderer {
             incoming.acceptable && pressed == Some(Control::Accept),
             body,
         )
+    }
+
+    fn conflicts(
+        &mut self,
+        canvas: &mut Canvas,
+        incoming: &IncomingTransfer,
+        content: Rect,
+        mut y: u32,
+        body: u16,
+        small: u16,
+    ) -> io::Result<()> {
+        let count = incoming.conflicts.len();
+        let heading = if incoming.files.len() == 1 {
+            "File already exists".into()
+        } else {
+            format!(
+                "File already exists · {count} of {} files",
+                incoming.files.len()
+            )
+        };
+        self.paragraph(canvas, &heading, content, y, body, 2)?;
+        y += u32::from((body + 8) * 2 + 12);
+
+        let conflict = &incoming.conflicts[0];
+        let size = incoming
+            .files
+            .iter()
+            .find(|file| file.name == conflict.name)
+            .and_then(|file| file.size)
+            .map_or_else(|| "Size unknown".into(), format_bytes);
+        self.paragraph(canvas, &conflict.name, content, y, small, 2)?;
+        y += u32::from((small + 8) * 2);
+        self.paragraph(canvas, &size, content, y, small, 1)?;
+        y += u32::from(small + 12);
+
+        let proposed = format!("Keep both as {}", conflict.keep_both_name);
+        self.paragraph(canvas, &proposed, content, y, small, 2)?;
+        if incoming
+            .conflicts
+            .iter()
+            .any(|conflict| !conflict.replaceable)
+        {
+            y += u32::from((small + 8) * 2 + 12);
+            let note = if incoming.can_replace() {
+                "Conflicts ineligible for replacement keep both copies."
+            } else {
+                "These entries can only be kept both."
+            };
+            self.paragraph(canvas, note, content, y, small, 3)?;
+        }
+        Ok(())
     }
 
     fn receiving(
@@ -476,12 +549,23 @@ impl Renderer {
             heading,
         )?;
         if let Some(completed) = &app.completed {
+            let mut names = completed.files.iter().take(3).cloned().collect::<Vec<_>>();
+            if completed.files.len() > names.len() {
+                names.push(format!("+ {} more", completed.files.len() - names.len()));
+            }
             let summary = format!(
                 "{}\n{}\nSaved in /mnt/us/documents/",
-                file_summary(&completed.files),
+                names.join("\n"),
                 format_bytes(completed.total_bytes)
             );
-            self.paragraph(canvas, &summary, content, center_y + 170, body, 5)?;
+            self.paragraph(
+                canvas,
+                &summary,
+                content,
+                center_y + 170,
+                body,
+                names.len() + 2,
+            )?;
         }
         Ok(())
     }
@@ -686,6 +770,7 @@ fn preview_apps(now: Instant) -> Vec<(&'static str, App)> {
         total_bytes: Some(10_000_000),
         acceptable: true,
         rejection_reason: None,
+        conflicts: Vec::new(),
     };
     let completed = CompletedTransfer {
         files: vec!["Neuromancer.epub".into()],
@@ -704,6 +789,16 @@ fn preview_apps(now: Instant) -> Vec<(&'static str, App)> {
     incoming_app.apply(AppEvent::Discoverable, now);
     incoming_app.apply(AppEvent::Incoming(incoming.clone()), now);
     apps.push(("04-incoming", incoming_app));
+    let mut conflict = incoming.clone();
+    conflict.conflicts.push(crate::app::FileConflict {
+        name: conflict.files[0].name.clone(),
+        keep_both_name: "Neuromancer — a long filename (1).epub".into(),
+        replaceable: true,
+    });
+    let mut conflict_app = App::new("PaperDrop");
+    conflict_app.apply(AppEvent::Discoverable, now);
+    conflict_app.apply(AppEvent::Incoming(conflict), now);
+    apps.push(("04-conflict", conflict_app));
     let mut receiving = App::new("PaperDrop");
     receiving.apply(AppEvent::Discoverable, now);
     receiving.apply(AppEvent::Incoming(incoming.clone()), now);

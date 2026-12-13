@@ -1,16 +1,19 @@
+use std::collections::HashSet;
 use std::io::{self, Read, Write};
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use owly_airdrop::driver::tls::{self, Identity};
-use owly_airdrop::proto::messages::Offer;
+use owly_airdrop::proto::archive::extract::{Limits, RelPath};
+use owly_airdrop::proto::messages::{AskRequest, Offer};
 use owly_airdrop::proto::receiver::{self, Connection, Event};
 
 use crate::app::{
-    AppEvent, CompletedTransfer, IncomingTransfer, OfferedFile, TransferProgress, UiAction,
+    AppEvent, CompletedTransfer, ConflictPolicy, IncomingTransfer, OfferedFile, TransferProgress,
+    UiAction,
 };
 use crate::config::Config;
-use crate::storage::{Staging, validate_name};
+use crate::storage::{PublicationPlan, Staging, validate_name};
 
 pub fn tls_config(identity: &Identity) -> io::Result<Arc<rustls::ServerConfig>> {
     #[allow(
@@ -42,11 +45,17 @@ pub struct Session {
     destination: PathBuf,
     limit: u64,
     staging: Option<Staging>,
-    pending: Option<bool>,
+    pending: Option<PendingOffer>,
+    accepted: Option<(PublicationPlan, ConflictPolicy)>,
     offered: Vec<OfferedFile>,
     progress: TransferProgress,
     deferred: Option<TransferEvent>,
     closed: bool,
+}
+
+struct PendingOffer {
+    incoming: IncomingTransfer,
+    plan: Option<PublicationPlan>,
 }
 
 impl Session {
@@ -63,6 +72,7 @@ impl Session {
             limit: config.max_transfer_bytes,
             staging: None,
             pending: None,
+            accepted: None,
             offered: Vec::new(),
             progress: TransferProgress::default(),
             deferred: None,
@@ -90,19 +100,41 @@ impl Session {
     }
 
     pub fn answer(&mut self, accept: bool) -> io::Result<()> {
-        let permitted = self
+        self.answer_with_policy(accept.then_some(ConflictPolicy::KeepBoth))
+    }
+
+    pub fn pending_offer(&self, id: u64) -> Option<IncomingTransfer> {
+        let mut incoming = self.pending.as_ref()?.incoming.clone();
+        incoming.id = id;
+        Some(incoming)
+    }
+
+    pub fn answer_with_policy(&mut self, policy: Option<ConflictPolicy>) -> io::Result<()> {
+        let pending = self
             .pending
             .take()
             .ok_or_else(|| io::Error::other("no pending transfer"))?;
-        if accept && permitted {
-            self.connection.accept();
+        if let Some(policy) = policy
+            && let Some(plan) = pending.plan
+            && (policy == ConflictPolicy::KeepBoth || pending.incoming.can_replace())
+        {
+            self.offered = pending.incoming.files;
+            self.accepted = Some((plan, policy));
+            if policy == ConflictPolicy::ReplaceExisting {
+                self.connection.accept_validated_upload();
+            } else {
+                self.connection.accept();
+            }
             return Ok(());
         }
         self.connection.decline();
-        if accept {
+        if policy.is_some() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "offer is outside the configured file policy",
+                pending
+                    .incoming
+                    .rejection_reason
+                    .unwrap_or_else(|| "the offer has no eligible replacement".into()),
             ));
         }
         Ok(())
@@ -111,6 +143,7 @@ impl Session {
     pub fn cancel(&mut self) {
         self.closed = true;
         self.pending = None;
+        self.accepted = None;
         self.staging = None;
         self.deferred = None;
     }
@@ -125,15 +158,14 @@ impl Session {
         while let Some(event) = self.connection.poll() {
             let result = match event {
                 Event::Ask(ref ask) => {
-                    self.offered = offered_files(&ask.offer);
-                    self.pending = Some(offer_allowed(&ask.offer, self.limit));
+                    self.pending = Some(inspect_ask(ask, &self.destination, self.limit));
                     return Some(TransferEvent::Protocol(event));
                 }
                 Event::AskWithdrawn => {
                     self.pending = None;
                     return Some(TransferEvent::Protocol(event));
                 }
-                Event::UploadStarted => match Staging::new(&self.destination, self.limit) {
+                Event::UploadStarted => match self.start_staging() {
                     Ok(staging) => {
                         self.staging = Some(staging);
                         self.progress = TransferProgress {
@@ -236,23 +268,18 @@ impl Session {
             .as_mut()
             .ok_or_else(|| io::Error::other("no upload staging was opened"))
     }
+
+    fn start_staging(&mut self) -> io::Result<Staging> {
+        let (plan, policy) = self
+            .accepted
+            .take()
+            .ok_or_else(|| io::Error::other("no accepted transfer plan"))?;
+        Staging::new(&self.destination, self.limit, plan, policy)
+    }
 }
 
 fn stage_error(stage: &'static str, error: io::Error) -> io::Error {
     io::Error::new(error.kind(), format!("{stage}: {error}"))
-}
-
-fn offered_files(offer: &Offer) -> Vec<OfferedFile> {
-    match offer {
-        Offer::Files(files) => files
-            .iter()
-            .map(|file| OfferedFile {
-                name: file.name.clone(),
-                size: file.size,
-            })
-            .collect(),
-        Offer::Urls(_) => Vec::new(),
-    }
 }
 
 fn expected_bytes(files: &[OfferedFile]) -> Option<u64> {
@@ -261,57 +288,76 @@ fn expected_bytes(files: &[OfferedFile]) -> Option<u64> {
         .try_fold(0_u64, |total, file| total.checked_add(file.size?))
 }
 
-fn describe_ask(
-    id: u64,
-    ask: &owly_airdrop::proto::messages::AskRequest,
-    limit: u64,
-) -> IncomingTransfer {
-    let files = offered_files(&ask.offer);
-    let acceptable = offer_allowed(&ask.offer, limit);
-    let rejection_reason = (!acceptable).then(|| match ask.offer {
-        Offer::Urls(_) => "Only document files can be received".into(),
-        Offer::Files(ref files) if files.is_empty() => "The transfer contains no files".into(),
-        Offer::Files(ref files)
-            if files
-                .iter()
-                .map(|file| file.size.unwrap_or(0))
-                .try_fold(0_u64, |total, size| total.checked_add(size))
-                .is_none_or(|total| total > limit) =>
-        {
-            "The transfer exceeds the configured size limit".into()
-        }
-        Offer::Files(_) => "Only new, flat files with valid document names are supported".into(),
-    });
-    IncomingTransfer {
-        id,
+fn inspect_ask(ask: &AskRequest, destination: &std::path::Path, limit: u64) -> PendingOffer {
+    let mut incoming = IncomingTransfer {
+        id: 0,
         sender: ask.sender_computer_name.clone(),
-        total_bytes: expected_bytes(&files),
-        files,
-        acceptable,
-        rejection_reason,
-    }
+        total_bytes: None,
+        files: Vec::new(),
+        acceptable: false,
+        rejection_reason: None,
+        conflicts: Vec::new(),
+    };
+    let plan = match validate_offer(&ask.offer, limit) {
+        Ok(files) => {
+            incoming.total_bytes = expected_bytes(&files);
+            incoming.files = files;
+            match PublicationPlan::inspect(destination, &incoming.files) {
+                Ok((plan, conflicts)) => {
+                    incoming.conflicts = conflicts;
+                    incoming.acceptable = true;
+                    Some(plan)
+                }
+                Err(error) => {
+                    incoming.rejection_reason = Some(format!("Cannot check destination: {error}"));
+                    None
+                }
+            }
+        }
+        Err(reason) => {
+            incoming.rejection_reason = Some(reason.into());
+            None
+        }
+    };
+    PendingOffer { incoming, plan }
 }
 
-fn offer_allowed(offer: &Offer, limit: u64) -> bool {
+fn validate_offer(offer: &Offer, limit: u64) -> Result<Vec<OfferedFile>, &'static str> {
+    const INVALID_NAME: &str = "Only flat files with valid document names are supported";
     let Offer::Files(files) = offer else {
-        return false;
+        return Err("Only document files can be received");
     };
-    !files.is_empty()
-        && files
-            .iter()
-            .try_fold(limit, |remaining, file| {
-                let path =
-                    owly_airdrop::proto::archive::extract::RelPath::parse(&file.bom_path).ok()?;
-                if file.is_directory
-                    || path.components().len() != 1
-                    || validate_name(path.last()).is_err()
-                    || validate_name(&file.name).is_err()
-                {
-                    return None;
-                }
-                remaining.checked_sub(file.size.unwrap_or(0))
+    if files.is_empty() {
+        return Err("The transfer contains no files");
+    }
+    if files.len() > Limits::default().max_entries as usize {
+        return Err("The transfer contains too many files");
+    }
+    let mut remaining = limit;
+    let mut seen = HashSet::new();
+    files
+        .iter()
+        .map(|file| {
+            let path = RelPath::parse(&file.bom_path).map_err(|_| INVALID_NAME)?;
+            if file.is_directory
+                || path.components().len() != 1
+                || validate_name(path.last()).is_err()
+                || validate_name(&file.name).is_err()
+            {
+                return Err(INVALID_NAME);
+            }
+            if !seen.insert(path.last().to_owned()) {
+                return Err("The transfer lists the same archive filename more than once");
+            }
+            remaining = remaining
+                .checked_sub(file.size.unwrap_or(0))
+                .ok_or("The transfer exceeds the configured size limit")?;
+            Ok(OfferedFile {
+                name: path.last().into(),
+                size: file.size,
             })
-            .is_some()
+        })
+        .collect()
 }
 
 use std::net::{Ipv6Addr, SocketAddrV6};
@@ -391,7 +437,10 @@ enum ConnectionPolicy {
 
 #[derive(Debug)]
 enum ConnectionCommand {
-    Answer(bool, Option<tokio::sync::oneshot::Sender<()>>),
+    Answer(
+        Option<ConflictPolicy>,
+        Option<tokio::sync::oneshot::Sender<()>>,
+    ),
     Cancel(Option<tokio::sync::oneshot::Sender<()>>),
 }
 
@@ -579,16 +628,20 @@ async fn serve_connections(
             },
             action = next_action(mode) => {
                 match action {
-                    Some(UiAction::Accept(id) | UiAction::Decline(id)) => {
+                    Some(UiAction::Accept(id) | UiAction::Resolve(id, _) | UiAction::Decline(id)) => {
                         if deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline) {
                             break;
                         }
-                        let accept = matches!(action, Some(UiAction::Accept(_)));
+                        let policy = match action {
+                            Some(UiAction::Accept(_)) => Some(ConflictPolicy::KeepBoth),
+                            Some(UiAction::Resolve(_, policy)) => Some(policy),
+                            _ => None,
+                        };
                         if let Some(active) = active.as_mut().filter(|active| {
                             active.id == id && active.stage == TransferStage::Prompt
                         }) && let Some(control) = controls.get(&id)
-                            && control.send(ConnectionCommand::Answer(accept, None)).is_ok()
-                            && accept
+                            && control.send(ConnectionCommand::Answer(policy, None)).is_ok()
+                            && policy.is_some()
                         {
                             active.stage = TransferStage::Accepted;
                         }
@@ -724,7 +777,7 @@ fn handle_controlled_event(
                 Some(AppEvent::Incoming(incoming))
             } else {
                 if let Some(control) = controls.get(&id) {
-                    let _ = control.send(ConnectionCommand::Answer(false, None));
+                    let _ = control.send(ConnectionCommand::Answer(None, None));
                 }
                 eprintln!("paperdrop: declined concurrent transfer request on connection {id}");
                 None
@@ -813,7 +866,7 @@ async fn begin_controlled_shutdown(
     };
     let (acknowledged, acknowledgement) = tokio::sync::oneshot::channel();
     let command = match active.stage {
-        TransferStage::Prompt => ConnectionCommand::Answer(false, Some(acknowledged)),
+        TransferStage::Prompt => ConnectionCommand::Answer(None, Some(acknowledged)),
         TransferStage::Accepted | TransferStage::Receiving => {
             ConnectionCommand::Cancel(Some(acknowledged))
         }
@@ -921,8 +974,10 @@ async fn connection(
                     timer = after.map(|duration| Instant::now() + duration);
                     None
                 }
-                TransferEvent::Protocol(Event::Ask(ask)) => {
-                    let incoming = describe_ask(id, &ask, config.max_transfer_bytes);
+                TransferEvent::Protocol(Event::Ask(_)) => {
+                    let incoming = session
+                        .pending_offer(id)
+                        .ok_or_else(|| io::Error::other("missing incoming offer"))?;
                     let accepted = match policy {
                         ConnectionPolicy::Automatic => session.answer(true).is_ok(),
                         ConnectionPolicy::Controlled { .. } => false,
@@ -934,6 +989,9 @@ async fn connection(
                 }
                 TransferEvent::Protocol(Event::Close) => {
                     let _ = tls.shutdown().await;
+                    if let Some(acknowledged) = answer_ack.take() {
+                        let _ = acknowledged.send(());
+                    }
                     return Ok(());
                 }
                 TransferEvent::Protocol(_) => None,
@@ -970,12 +1028,12 @@ async fn connection(
         tokio::select! {
             command = next_command(&mut policy) => {
                 match command {
-                    Some(ConnectionCommand::Answer(accept, acknowledged)) => {
-                        match session.answer(accept) {
-                            Ok(()) if !accept => {
+                    Some(ConnectionCommand::Answer(policy, acknowledged)) => {
+                        match session.answer_with_policy(policy) {
+                            Ok(()) if policy.is_none() => {
                                 let _ = events.send(ConnectionEvent { id, kind: ConnectionEventKind::Declined });
                             }
-                            Err(error) if accept && error.kind() == io::ErrorKind::InvalidData => {
+                            Err(error) if error.kind() == io::ErrorKind::InvalidData => {
                                 let _ = events.send(ConnectionEvent { id, kind: ConnectionEventKind::Declined });
                             }
                             Err(error) if error.kind() == io::ErrorKind::Other => {
@@ -1308,6 +1366,7 @@ mod tcp_tests {
             AppEvent::Failed { .. }
         ));
         assert!(!destination.path().join("controlled.txt").exists());
+        std::fs::write(destination.path().join("controlled.txt"), b"original").unwrap();
 
         let stream = TcpStream::connect(address).await.unwrap();
         let mut stream = connector.connect(tls::server_name(), stream).await.unwrap();
@@ -1325,7 +1384,13 @@ mod tcp_tests {
         };
         assert_eq!(incoming.sender, "touch fixture");
         assert!(incoming.acceptable);
-        actions.send(UiAction::Accept(incoming.id)).unwrap();
+        assert!(incoming.conflicts[0].replaceable);
+        actions
+            .send(UiAction::Resolve(
+                incoming.id,
+                ConflictPolicy::ReplaceExisting,
+            ))
+            .unwrap();
         let answer = response(&mut stream).await.unwrap();
         assert!(answer.starts_with(b"HTTP/1.1 200"), "{answer:?}");
         stream
@@ -1345,11 +1410,38 @@ mod tcp_tests {
             std::fs::read(destination.path().join("controlled.txt")).unwrap(),
             b"touch-controlled transfer"
         );
-        actions
-            .send(UiAction::Exit {
-                cancel_transfer: false,
-            })
-            .unwrap();
+        for exit in [false, true] {
+            let stream = TcpStream::connect(address).await.unwrap();
+            let mut stream = connector.connect(tls::server_name(), stream).await.unwrap();
+            stream
+                .write_all(&ask_request(&sender, "fixture", &offer))
+                .await
+                .unwrap();
+            let AppEvent::Incoming(incoming) = event_rx.recv().await.unwrap() else {
+                panic!("expected a conflict prompt");
+            };
+            assert!(incoming.conflicts[0].replaceable);
+            let action = if exit {
+                UiAction::Exit {
+                    cancel_transfer: true,
+                }
+            } else {
+                UiAction::Decline(incoming.id)
+            };
+            actions.send(action).unwrap();
+            assert!(
+                response(&mut stream)
+                    .await
+                    .unwrap()
+                    .starts_with(b"HTTP/1.1 401")
+            );
+            if !exit {
+                assert!(matches!(
+                    event_rx.recv().await,
+                    Some(AppEvent::TransferDeclined)
+                ));
+            }
+        }
         tokio::time::timeout(Duration::from_secs(5), server)
             .await
             .unwrap()

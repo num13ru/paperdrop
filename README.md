@@ -38,9 +38,9 @@ Native radio remains disabled in the default configuration. Do not enable it out
 
 ## Receiver behavior
 
-Only new, flat document files with validated names are accepted. URLs, directories, traversal, excess sizes, and existing-name collisions are refused. The graphical application requires a matching touch Accept; concurrent requests are declined. The diagnostic `receive` command retains automatic acceptance for the established test workflow.
+PaperDrop receives flat document files with validated names and declines concurrent requests. The usual Accept and Decline buttons appear when every destination name is free. If a name is taken, Keep both adds a numbered suffix before the extension. Replace existing applies to approved regular files after the complete upload validates. Late collisions and unsupported destination entries are saved under unique filenames. The diagnostic `receive` command accepts eligible offers using Keep both.
 
-Progress counts uncompressed bytes only after they are successfully written to staging. Offered file sizes provide the expected total; missing sizes produce an indeterminate indicator. Transport/TLS bytes are never compared with uncompressed file totals. Completed files are published individually with no intentional overwrite, and the completion screen reports their actual names and byte count.
+Progress counts uncompressed bytes only after they are successfully written to staging. Offered sizes provide the expected total. When sizes are missing, progress is indeterminate. The completion screen reports the saved filenames and byte count.
 
 Application termination or power loss can leave a hidden `.paperdrop-*` staging directory. Review and remove stale staging only while PaperDrop is stopped. A `/mnt/us/paperdrop/recovery.required` marker blocks new native sessions until the device state has been reviewed. [Radio contract](docs/architecture/radio-contract.md)
 

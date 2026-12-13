@@ -167,6 +167,7 @@ struct Slots {
     /// Whether an `/Ask` has been made, accepted or not.
     asked: bool,
     upload: bool,
+    verify_upload: bool,
 }
 
 /// One TLS connection's worth of receiver.
@@ -243,6 +244,12 @@ impl Connection {
 
     pub fn accept(&mut self) {
         self.answer(Answer::Accept);
+    }
+
+    /// Require complete HTTP framing and compression validation before publication.
+    pub fn accept_validated_upload(&mut self) {
+        self.slots.verify_upload = true;
+        self.accept();
     }
 
     pub fn decline(&mut self) {
@@ -625,7 +632,14 @@ impl Connection {
 
     fn upload(&mut self, mut up: Box<Upload>) -> bool {
         loop {
-            let step = up.unpacker.next(&up.pending[up.pending_pos..]);
+            let pending = &up.pending[up.pending_pos..];
+            let step = if self.slots.verify_upload && up.unpacker.is_complete() {
+                up.unpacker
+                    .validate_tail(pending)
+                    .map(|consumed| (consumed, None))
+            } else {
+                up.unpacker.next(pending)
+            };
             let (n, step) = match step {
                 Ok(step) => step,
                 Err(e) => {
@@ -642,6 +656,7 @@ impl Connection {
                     Unpacked::EndFile => Event::EndFile,
                     // UP-11: done at the archive's trailer, whether or not the
                     // body's own end has arrived.
+                    Unpacked::Complete if self.slots.verify_upload => continue,
                     Unpacked::Complete => {
                         self.events.push_back(Event::UploadComplete);
                         let body = (!up.decoder.is_done()).then_some(up.decoder);
@@ -655,8 +670,13 @@ impl Connection {
             }
             // The unpacker wants more of the body.
             if up.decoder.is_done() {
-                let e = up.unpacker.finish().unwrap_err();
-                self.upload_failed(UploadError::Archive(e));
+                match up.unpacker.finish_validated() {
+                    Ok(()) => {
+                        self.events.push_back(Event::UploadComplete);
+                        self.state = State::Finishing { body: None };
+                    }
+                    Err(error) => self.upload_failed(UploadError::Archive(error)),
+                }
                 return true;
             }
             match up.decoder.decode(&self.input) {
