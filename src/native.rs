@@ -24,7 +24,7 @@ mod platform {
     use crate::ui::{Frame, Renderer};
     use crate::{radio, receiver};
 
-    const IDLE_FRAME: Duration = Duration::from_secs(1);
+    const IDLE_FRAME: Duration = Duration::from_millis(500);
     const PROGRESS_FRAME: Duration = Duration::from_millis(500);
     const PROGRESS_REFRESH: Duration = Duration::from_millis(300);
 

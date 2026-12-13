@@ -7,6 +7,7 @@ use kindle_ui::input::{Point, TouchEvent};
 
 pub const RESPONSE_TIMEOUT: Duration = Duration::from_secs(15);
 pub const RESULT_VISIBLE: Duration = Duration::from_secs(3);
+pub(crate) const IDLE_RING_COUNT: u8 = 5;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Phase {
@@ -408,7 +409,7 @@ impl App {
         if self.phase != Phase::Discoverable {
             return false;
         }
-        self.animation_frame = (self.animation_frame + 1) % 3;
+        self.animation_frame = (self.animation_frame + 1) % IDLE_RING_COUNT;
         true
     }
 

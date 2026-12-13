@@ -10,8 +10,8 @@ use std::time::Instant;
 use kindle_ui::display::Rect;
 
 use crate::app::{
-    App, AppEvent, CompletedTransfer, Control, IncomingTransfer, Layout, OfferedFile, Phase,
-    TransferProgress, format_bytes,
+    App, AppEvent, CompletedTransfer, Control, IDLE_RING_COUNT, IncomingTransfer, Layout,
+    OfferedFile, Phase, TransferProgress, format_bytes,
 };
 use canvas::{BLACK, Canvas, WHITE};
 use text::{Align, Font, TextRenderer};
@@ -190,15 +190,16 @@ impl Renderer {
         body: u16,
         small: u16,
     ) -> io::Result<()> {
-        let pulse = u32::from(app.animation_frame);
         let ring = layout.animation;
         let center_x = ring.x + ring.width / 2;
         let center_y = ring.y + ring.height / 2;
         let outer_radius = ring.width.min(ring.height) / 2 - 8;
+        let inner_radius = outer_radius * 2 / 5;
         canvas.ring(center_x, center_y, 14, 14)?;
-        for index in 0..3u32 {
-            let ring_radius = outer_radius * (index + 2) / 4;
-            let thickness = if index == pulse { 8 } else { 2 };
+        for index in 0..IDLE_RING_COUNT {
+            let ring_radius = inner_radius
+                + (outer_radius - inner_radius) * u32::from(index) / u32::from(IDLE_RING_COUNT - 1);
+            let thickness = if index == app.animation_frame { 8 } else { 2 };
             canvas.ring(center_x, center_y, ring_radius, thickness)?;
         }
         let text_y = ring.y + ring.height + 24;
@@ -827,9 +828,17 @@ mod tests {
             let stride = previous.stride();
             let gap_start = (region.y + region.height) as usize * stride;
             let gap_end = gap_start + 24 * stride;
+            let center = (region.y + region.height / 2) as usize * stride
+                + (region.x + region.width / 2) as usize;
+            let radial_end = center + (region.width / 2) as usize;
             renderer.render(&app, &mut previous).unwrap();
 
-            for _ in 0..3 {
+            for _ in 0..IDLE_RING_COUNT {
+                let ink_runs = previous.pixels()[center..radial_end]
+                    .split(|&pixel| pixel == WHITE)
+                    .filter(|run| !run.is_empty())
+                    .count();
+                assert_eq!(ink_runs, 6, "expected the center dot and five rings");
                 assert!(
                     previous.pixels()[gap_start..gap_end]
                         .iter()
