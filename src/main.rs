@@ -8,7 +8,7 @@ use paperdrop::{radio, receiver};
 use serde_json::{Value, json};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-const USAGE: &str = "Usage: paperdrop [--config FILE] [--version|capabilities|doctor|receive]\n       paperdrop preview [DIRECTORY]";
+const USAGE: &str = "Usage: paperdrop [--config FILE] [--version|capabilities|doctor|receive|app]\n       paperdrop preview [DIRECTORY]";
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> ExitCode {
@@ -75,7 +75,7 @@ async fn main() -> ExitCode {
             println!("{USAGE}");
             ExitCode::SUCCESS
         }
-        Some("capabilities" | "doctor" | "receive") => {
+        Some("capabilities" | "doctor" | "receive" | "app") => {
             let result = match Config::load(path) {
                 Ok(config) => run(command.to_str().unwrap(), &config).await,
                 Err(error) => Err(error),
@@ -121,6 +121,10 @@ async fn run(command: &str, config: &Config) -> io::Result<ExitCode> {
                 "tls_configuration": tls.is_ok(),
                 "tls_error": tls.err().map(|error| error.to_string()),
             }))?;
+        }
+        "app" => {
+            paperdrop::native::run(config.clone())?;
+            return Ok(ExitCode::SUCCESS);
         }
         "receive" => {
             event(json!({"event": "checking_capabilities"}))?;

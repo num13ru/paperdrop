@@ -136,7 +136,7 @@ impl Layout {
                 x: margin,
                 y: height / 2,
                 width: exit.width,
-                height: 180,
+                height: 260,
             },
             decline: Rect {
                 x: margin,
