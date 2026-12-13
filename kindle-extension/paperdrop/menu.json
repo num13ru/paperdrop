@@ -5,6 +5,7 @@
       "items": [
         { "name": "Check capabilities", "action": "sh bin/run.sh" },
         { "name": "Receive for 120 seconds", "action": "sh bin/run.sh receive" },
+        { "name": "Recover interrupted receive", "action": "sh bin/run.sh recover" },
         { "name": "Show status", "action": "sh bin/status.sh" }
       ]
     }

@@ -13,6 +13,9 @@ case "$run" in
         fi
         ;;
 esac
+if [ -r "$base/app-status.txt" ]; then
+    IFS= read -r message < "$base/app-status.txt" || message='PaperDrop status unavailable'
+fi
 printf '%s\n' "$message"
 if command -v eips >/dev/null 2>&1; then
     eips 1 1 "$message"
