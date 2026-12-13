@@ -1,4 +1,4 @@
-# Containerless Kindle build
+# Build and deploy PaperDrop
 
 ## Build and verify
 
@@ -18,9 +18,66 @@ nix develop -c sh scripts/build.sh
 
 Run the workspace test and Clippy commands on a Linux host to exercise Linux-only code. The macOS host suite covers platform-independent code, and the ARM cross-build compiles the Kindle code. Device execution and wireless integration are separate checks. The deployment regression suite uses simulated MTP and runs without a Kindle.
 
-## Deployment
+## Prepare to deploy
 
-Use the verified release with the [Kindle installation and update commands](../README.md#kindle-installation-and-updates). The deploy script needs `mtp-rs` on `PATH`, the pinned firmware-matched helper artifacts for install or update, and the USB location of the target PW6. The app build does not rebuild the helpers. Use the Linux `kernel-abi` Nix shell and the [kernel build guide](architecture/pw6-kernel-build-environment.md) for helper work.
+Use a jailbroken Kindle Paperwhite (12th generation, PW6) on firmware **5.17.1.0.4** with KUAL and the stock Wi-Fi driver. Have `mtp-rs` on the host's `PATH`. [mtp-rs CLI](https://crates.io/crates/mtp-rs-cli)
+
+Install and update require the verified ARMv7 release and the two firmware-matched helper artifacts. The deploy script checks the helpers against pinned SHA-256 digests. Build them in the Linux `kernel-abi` Nix shell using the firmware-matched inputs. [Kernel build guide](architecture/pw6-kernel-build-environment.md) · [Expected helper paths and digests](../scripts/deploy.sh)
+
+Connect the Kindle by USB and confirm the target. Set `kindle_usb_location` to the Kindle's current USB location in decimal or `0x`-prefixed hexadecimal. `mtp-rs devices` lists attached devices.
+
+## Install or update
+
+Use `install` for a fresh `/extensions/paperdrop` directory.
+
+```sh
+nix develop -c bash scripts/deploy.sh install "$kindle_usb_location"
+```
+
+Use `update` for an existing installation. The script skips matching files, retains a verified rollback pair before replacing the UI, and reads back the active binary and checksum. The diagnostic binary stays in its own slot.
+
+```sh
+nix develop -c bash scripts/deploy.sh update "$kindle_usb_location"
+```
+
+After deployment, unplug the Kindle and select **PaperDrop → Launch PaperDrop** in KUAL.
+
+## Configure the receiver
+
+KUAL reads `/mnt/us/extensions/paperdrop/bin/receive.json` for both **Launch PaperDrop** and **Receive for 120 seconds**. The bundled configuration enables native radio on the target Kindle. The CLI defaults to disabled radio when started without a configuration file.
+
+```json
+{
+  "receiver_name": "PaperDrop",
+  "destination": "/mnt/us/documents",
+  "max_transfer_bytes": 268435456,
+  "native_radio_enabled": true,
+  "receive_seconds": 120,
+  "app_idle_seconds": 900
+}
+```
+
+The interactive receiver allows 15 minutes of discovery and prompt time by default. It pauses that timeout during an accepted transfer and resumes the remaining idle time afterward. `receive_seconds` controls the diagnostic receiver's fixed window.
+
+## Roll back, recover, or fetch a report
+
+The updater attempts to restore the previous build if activation fails. If the active UI is incomplete or invalid after an interruption, reconnect USB and restore the verified rollback pair.
+
+```sh
+nix develop -c bash scripts/deploy.sh rollback "$kindle_usb_location"
+```
+
+After exiting PaperDrop, reconnect USB, confirm the current USB location, and fetch the latest device report from `/mnt/us/paperdrop/run.*`.
+
+```sh
+nix develop -c bash scripts/deploy.sh fetch "$kindle_usb_location"
+```
+
+The script saves `report.log` and `status.txt` under `artifacts/hardware/` and returns a failure status when the recorded run failed.
+
+Power loss or forced termination can leave hidden `.paperdrop-*` staging directories. Review and remove stale staging while PaperDrop is stopped. A `/mnt/us/paperdrop/recovery.required` marker blocks new native sessions. Use **PaperDrop → Recover interrupted receive** in KUAL to run recovery. [Radio contract](architecture/radio-contract.md)
+
+To uninstall, confirm the target Kindle and remove `/extensions/paperdrop` over MTP. The separate `/paperdrop` directory on the device contains reports and recovery state.
 
 ## Build outputs and caches
 
