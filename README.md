@@ -6,16 +6,7 @@ Milestone 2B established the bounded KODrop-derived receiver and verified TXT an
 
 ## Build and check
 
-The pinned environment includes Rust, the ARMv7 musl target, LLVM, and the required cross-compiler settings. Use `nix develop path:.` in a checkout with untracked files.
-
-```sh
-nix develop path:. -c cargo fmt --all -- --check
-nix develop path:. -c cargo clippy --workspace --all-targets -- -D warnings
-nix develop path:. -c cargo test --workspace
-nix develop path:. -c sh scripts/build.sh
-```
-
-The release is `target/armv7-unknown-linux-musleabihf/release/paperdrop`. The build script checks for a statically linked ARMv7 executable. Host and Linux tests need no Kindle Wi-Fi hardware and do not activate the native radio.
+Run `nix develop -c sh scripts/build.sh` to build and verify the static ARMv7 release at `target/armv7-unknown-linux-musleabihf/release/paperdrop`. Use `nix develop path:. -c` if the checkout has untracked source files. Follow the [containerless Kindle build guide](docs/containerless-kindle-build.md) for the full check suite and Linux test requirements.
 
 ## Commands
 
