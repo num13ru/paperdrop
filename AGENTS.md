@@ -16,11 +16,19 @@
 - Run `git diff --check`, inspect the complete diff, and run relevant formatting, compilation, linting, and tests. Report any verification you could not perform.
 - Run any `gh` command outside the sandbox so macOS Keychain credentials are available.
 
+## Code quality
+
+-  Run [`deslop-please`](https://github.com/deterministic-machines/deslop-please) to check for sloppy code structure.
+-  Errors flagged by `deslop-please` must be fixed from first principles, don't do mechanical moves to hide them.
+  - `module-cycle` & `tangle`: what is the indented layer of abstraction? Which module should be at which layer?
+  - `field-leak` & `shallow-module`: Why we have these fields/functions at all? What are the patterns of use? Can they be hidden behind a narrow interface? Don't fix each leak one at a time, fix them holistically.
+  - Draw a diagram to help user understand the before and proposed after structure.
+
 ## Kindle deployment
 
-- Target a jailbroken PW6 on firmware 5.17.1.0.4 with KUAL and the stock wireless driver. Confirm the Kindle and its USB location with `mtp-rs devices --json` and read-only MTP checks as needed. Report an unavailable device. Ask for direction if the target is ambiguous or recovery would require a materially different destructive action.
-- Use the verified Nix release and `nix develop -c bash scripts/deploy.sh <install|update|rollback|fetch> <Kindle USB location>`. Use `install` for a fresh `/extensions/paperdrop` and `update` for an existing installation. Keep transfer, verification, and recovery logic in the script and fix script failures there before retrying.
-- The update compares the host release SHA-256 with a read-back of the installed UI and skips matching files. For changed builds it retains a verified rollback pair and reads back the new active pair. Use the script's `rollback` if activation leaves an incomplete or invalid pair.
+- Target a jailbroken PW6 on firmware 5.17.1.0.4 with KUAL and the stock wireless driver.
+- Deploy the verified Nix release with `nix develop -c bash scripts/deploy.sh <action> <Kindle USB location>`. Use `update` for an existing PaperDrop installation, `install` for a fresh one, `rollback` to restore the previous build, and `fetch` to retrieve device reports.
+- Let the script handle transfers, checksum verification, and rollback. Fix script defects there before retrying. Report an unavailable device and ask for direction if the target is ambiguous or recovery requires a materially different destructive action.
 - Milestone 1 permits read-only hardware checks and installation under Kindle user storage. Active wireless work requires approval. Driver and firmware changes, kernel modules, USBNetwork, and SSH deployment are outside this milestone.
 - Report host test, ELF build, device execution, and wireless integration results individually. Record what was exercised and any remaining blockers.
 - Keep code and build outputs separate from `paperdrop-probe`. Cite research evidence and review licensing before reusing source.
