@@ -161,6 +161,7 @@ mod platform {
     ) -> io::Result<()> {
         let mut full_redraw = false;
         let mut progress_dirty = false;
+        let mut last_idle_frame = Instant::now();
         let mut last_progress = Instant::now()
             .checked_sub(PROGRESS_REFRESH)
             .unwrap_or_else(Instant::now);
@@ -170,7 +171,7 @@ mod platform {
             let now = Instant::now();
             let mut deadline = app.next_deadline();
             if app.phase() == Phase::Discoverable {
-                deadline = earliest(deadline, now + IDLE_FRAME);
+                deadline = earliest(deadline, last_idle_frame + IDLE_FRAME);
             }
             if app.phase() == Phase::Receiving && app.progress.expected_bytes.is_none() {
                 deadline = earliest(deadline, now + PROGRESS_FRAME);
@@ -290,7 +291,8 @@ mod platform {
                 full_redraw = false;
                 progress_dirty = false;
                 last_progress = Instant::now();
-            } else if app.advance_animation() {
+                last_idle_frame = last_progress;
+            } else if Instant::now() >= last_idle_frame + IDLE_FRAME && app.advance_animation() {
                 present(
                     display,
                     renderer,
@@ -301,6 +303,7 @@ mod platform {
                         Waveform::Du,
                     )),
                 )?;
+                last_idle_frame = Instant::now();
             } else if app.advance_indeterminate() {
                 progress_dirty = true;
             }

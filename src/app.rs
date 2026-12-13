@@ -393,7 +393,7 @@ impl App {
         if self.phase != Phase::Discoverable {
             return false;
         }
-        self.animation_frame = (self.animation_frame + 1) % 6;
+        self.animation_frame = (self.animation_frame + 1) % 3;
         true
     }
 

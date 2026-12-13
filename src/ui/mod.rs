@@ -184,14 +184,14 @@ impl Renderer {
         body: u16,
         small: u16,
     ) -> io::Result<()> {
-        let pulse = [0, 1, 2, 2, 1, 0][usize::from(app.animation_frame)];
+        let pulse = u32::from(app.animation_frame);
         let ring = layout.animation;
         let center_x = ring.x + ring.width / 2;
         let center_y = ring.y + ring.height / 2;
-        let radius = ring.width.min(ring.height) / 3;
+        let outer_radius = ring.width.min(ring.height) / 2 - 8;
         canvas.ring(center_x, center_y, 14, 14)?;
         for index in 0..3u32 {
-            let ring_radius = radius + index * radius / 2;
+            let ring_radius = outer_radius * (index + 2) / 4;
             let thickness = if index == pulse { 8 } else { 2 };
             canvas.ring(center_x, center_y, ring_radius, thickness)?;
         }
@@ -754,6 +754,47 @@ fn preview_apps(now: Instant) -> Vec<(&'static str, App)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn idle_pulse_stays_inside_its_refresh_region_and_leaves_a_gap_above_text() {
+        let mut renderer = Renderer::new().unwrap();
+        for (width, height) in [(400, 800), (1272, 1696)] {
+            let mut app = App::new("PaperDrop");
+            app.apply(AppEvent::Discoverable, Instant::now());
+            let region = Layout::new(width, height).animation;
+            let mut previous = Canvas::new(width, height).unwrap();
+            let mut next = Canvas::new(width, height).unwrap();
+            let stride = previous.stride();
+            let gap_start = (region.y + region.height) as usize * stride;
+            let gap_end = gap_start + 24 * stride;
+            renderer.render(&app, &mut previous).unwrap();
+
+            for _ in 0..3 {
+                assert!(
+                    previous.pixels()[gap_start..gap_end]
+                        .iter()
+                        .all(|&pixel| pixel == WHITE)
+                );
+                assert!(app.advance_animation());
+                renderer.render(&app, &mut next).unwrap();
+                let mut changed = false;
+                for (offset, (before, after)) in
+                    previous.pixels().iter().zip(next.pixels()).enumerate()
+                {
+                    if before != after {
+                        let x = (offset % stride) as u32;
+                        let y = (offset / stride) as u32;
+                        assert!(x >= region.x && x < region.x + region.width);
+                        assert!(y >= region.y && y < region.y + region.height);
+                        changed = true;
+                    }
+                }
+                assert!(changed);
+                std::mem::swap(&mut previous, &mut next);
+            }
+            assert_eq!(app.animation_frame, 0);
+        }
+    }
 
     #[test]
     fn every_preview_renders_a_bounded_pgm() {

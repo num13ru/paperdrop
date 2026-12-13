@@ -451,11 +451,13 @@ mod native {
                 .checked_mul(usize::from(self.info.height))
                 .context("canvas byte length overflow")?;
             ensure!(pixels.len() >= required, "canvas byte buffer too short");
+            let source_x = usize::try_from(region.x)?;
+            let source_y = usize::try_from(region.y)?;
             let first_x = usize::try_from(self.geometry.xoffset)?
-                .checked_add(usize::try_from(region.x)?)
+                .checked_add(source_x)
                 .context("framebuffer x offset overflow")?;
             let first_y = usize::try_from(self.geometry.yoffset)?
-                .checked_add(usize::try_from(region.y)?)
+                .checked_add(source_y)
                 .context("framebuffer y offset overflow")?;
             let mut rows = Vec::new();
             rows.try_reserve_exact(height)
@@ -466,8 +468,10 @@ mod native {
                     .and_then(|y| y.checked_mul(self.info.line_length))
                     .and_then(|start| start.checked_add(first_x))
                     .context("framebuffer write offset overflow")?;
-                let source = row
-                    .checked_mul(stride)
+                let source = source_y
+                    .checked_add(row)
+                    .and_then(|y| y.checked_mul(stride))
+                    .and_then(|start| start.checked_add(source_x))
                     .context("canvas row offset overflow")?;
                 ensure!(
                     target
@@ -639,6 +643,76 @@ mod native {
                 .mapping_len()
                 .is_err()
             );
+        }
+
+        #[test]
+        fn partial_write_copies_the_matching_canvas_region_to_the_visible_page() {
+            let geometry = Geometry {
+                xres: 5,
+                yres: 4,
+                xres_virtual: 8,
+                yres_virtual: 6,
+                xoffset: 2,
+                yoffset: 1,
+                bits_per_pixel: 8,
+                line_length: 10,
+                smem_len: 60,
+            };
+            let mapping_len = geometry.mapping_len().unwrap();
+            let file = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open("/dev/zero")
+                .unwrap();
+            // SAFETY: the test maps exactly mapping_len accessible bytes and
+            // transfers ownership of the mapping to Display for cleanup.
+            let address = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    mapping_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE,
+                    file.as_raw_fd(),
+                    0,
+                )
+            };
+            assert_ne!(address, libc::MAP_FAILED);
+            let mut display = Display {
+                file,
+                address: NonNull::new(address.cast()).unwrap(),
+                mapping_len,
+                geometry,
+                info: DisplayInfo {
+                    driver: "test".into(),
+                    width: 5,
+                    height: 4,
+                    line_length: 10,
+                    memory_len: 60,
+                },
+                snapshot: None,
+                next_marker: 1,
+            };
+            let canvas: Vec<u8> = (1..=28).collect();
+            display
+                .write_region(
+                    &canvas,
+                    7,
+                    Rect {
+                        x: 1,
+                        y: 2,
+                        width: 3,
+                        height: 2,
+                    },
+                )
+                .unwrap();
+
+            let mut expected = vec![0; mapping_len];
+            expected[33..36].copy_from_slice(&[16, 17, 18]);
+            expected[43..46].copy_from_slice(&[23, 24, 25]);
+            // SAFETY: Display still owns all mapping_len readable bytes.
+            let actual =
+                unsafe { std::slice::from_raw_parts(display.address.as_ptr(), mapping_len) };
+            assert_eq!(actual, expected);
         }
 
         #[test]
