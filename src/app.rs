@@ -271,7 +271,10 @@ impl App {
                 self.set_phase(Phase::Discoverable);
             }
             AppEvent::Incoming(incoming) => {
-                if self.phase != Phase::Discoverable {
+                if !matches!(
+                    self.phase,
+                    Phase::Discoverable | Phase::Completed | Phase::TransferFailed
+                ) {
                     return;
                 }
                 self.answered = None;

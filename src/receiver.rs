@@ -6,7 +6,9 @@ use owly_airdrop::driver::tls::{self, Identity};
 use owly_airdrop::proto::messages::Offer;
 use owly_airdrop::proto::receiver::{self, Connection, Event};
 
-use crate::app::{CompletedTransfer, OfferedFile, TransferProgress};
+use crate::app::{
+    AppEvent, CompletedTransfer, IncomingTransfer, OfferedFile, TransferProgress, UiAction,
+};
 use crate::config::Config;
 use crate::storage::{Staging, validate_name};
 
@@ -259,6 +261,37 @@ fn expected_bytes(files: &[OfferedFile]) -> Option<u64> {
         .try_fold(0_u64, |total, file| total.checked_add(file.size?))
 }
 
+fn describe_ask(
+    id: u64,
+    ask: &owly_airdrop::proto::messages::AskRequest,
+    limit: u64,
+) -> IncomingTransfer {
+    let files = offered_files(&ask.offer);
+    let acceptable = offer_allowed(&ask.offer, limit);
+    let rejection_reason = (!acceptable).then(|| match ask.offer {
+        Offer::Urls(_) => "Only document files can be received".into(),
+        Offer::Files(ref files) if files.is_empty() => "The transfer contains no files".into(),
+        Offer::Files(ref files)
+            if files
+                .iter()
+                .map(|file| file.size.unwrap_or(0))
+                .try_fold(0_u64, |total, size| total.checked_add(size))
+                .is_none_or(|total| total > limit) =>
+        {
+            "The transfer exceeds the configured size limit".into()
+        }
+        Offer::Files(_) => "Only new, flat files with valid document names are supported".into(),
+    });
+    IncomingTransfer {
+        id,
+        sender: ask.sender_computer_name.clone(),
+        total_bytes: expected_bytes(&files),
+        files,
+        acceptable,
+        rejection_reason,
+    }
+}
+
 fn offer_allowed(offer: &Offer, limit: u64) -> bool {
     let Offer::Files(files) = offer else {
         return false;
@@ -302,10 +335,139 @@ const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const MIN_UPLOAD_BYTES: u64 = 32 << 10;
 const RATE_WINDOW: Duration = Duration::from_secs(30);
 
-/// Run the AirDrop protocol on the native transport's configured TUN. File
-/// acceptance remains bounded by `Session`: URLs, directories, invalid names,
-/// traversal, excess sizes and overwrites are refused before publication.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TransferStage {
+    Prompt,
+    Receiving,
+    Finalizing,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ActiveTransfer {
+    id: u64,
+    stage: TransferStage,
+}
+
+enum ServerMode {
+    Automatic,
+    Controlled {
+        actions: Option<mpsc::UnboundedReceiver<UiAction>>,
+        events: mpsc::UnboundedSender<AppEvent>,
+    },
+}
+
+enum ConnectionPolicy {
+    Automatic,
+    Controlled {
+        commands: mpsc::UnboundedReceiver<ConnectionCommand>,
+    },
+}
+
+#[derive(Debug)]
+enum ConnectionCommand {
+    Answer(bool, Option<tokio::sync::oneshot::Sender<()>>),
+    Cancel(Option<tokio::sync::oneshot::Sender<()>>),
+}
+
+#[derive(Debug)]
+struct ConnectionEvent {
+    id: u64,
+    kind: ConnectionEventKind,
+}
+
+#[derive(Debug)]
+enum ConnectionEventKind {
+    Request {
+        incoming: IncomingTransfer,
+        accepted: bool,
+    },
+    Declined,
+    Withdrawn,
+    Receiving,
+    Progress(TransferProgress),
+    Finalizing,
+    Completed(CompletedTransfer),
+    Failed {
+        published: usize,
+        error: io::Error,
+    },
+    Closed,
+    ConnectionFailed {
+        error: io::Error,
+    },
+    Refused,
+}
+
+impl ConnectionEvent {
+    fn into_json(self) -> Option<serde_json::Value> {
+        let value = match self.kind {
+            ConnectionEventKind::Request { accepted, .. } => {
+                json!({"event":"request", "accepted":accepted})
+            }
+            ConnectionEventKind::Receiving => json!({"event":"upload_started"}),
+            ConnectionEventKind::Progress(progress) => {
+                json!({"event":"progress", "received_bytes":progress.received_bytes,
+                    "expected_bytes":progress.expected_bytes,
+                    "current_file":progress.current_file, "file_index":progress.file_index,
+                    "file_count":progress.file_count})
+            }
+            ConnectionEventKind::Finalizing => json!({"event":"finalizing"}),
+            ConnectionEventKind::Completed(completed) => {
+                json!({"event":"received", "files":completed.files.len(),
+                    "names":completed.files, "total_bytes":completed.total_bytes})
+            }
+            ConnectionEventKind::Failed { published, error } => {
+                json!({"event":"transfer_failed", "published":published,
+                    "kind":error.kind().to_string(), "error":error.to_string()})
+            }
+            ConnectionEventKind::ConnectionFailed { error } => {
+                json!({"event":"connection_failed", "kind":error.kind().to_string(),
+                    "error":error.to_string()})
+            }
+            ConnectionEventKind::Refused => {
+                json!({"event":"connection_refused", "reason":"capacity"})
+            }
+            ConnectionEventKind::Declined
+            | ConnectionEventKind::Withdrawn
+            | ConnectionEventKind::Closed => return None,
+        };
+        Some(value)
+    }
+}
+
+/// Run the AirDrop protocol with the diagnostic command's automatic acceptance.
+/// File policy, staging and cleanup are identical in both server modes.
 pub async fn serve(config: &Config, interface: &str, seconds: u64) -> io::Result<()> {
+    serve_inner(config, interface, seconds, ServerMode::Automatic).await
+}
+
+/// Run one touch-controlled transfer at a time. Additional requests are
+/// declined explicitly; request identifiers are scoped to their connection.
+pub async fn serve_controlled(
+    config: &Config,
+    interface: &str,
+    seconds: u64,
+    actions: mpsc::UnboundedReceiver<UiAction>,
+    events: mpsc::UnboundedSender<AppEvent>,
+) -> io::Result<()> {
+    serve_inner(
+        config,
+        interface,
+        seconds,
+        ServerMode::Controlled {
+            actions: Some(actions),
+            events,
+        },
+    )
+    .await
+}
+
+async fn serve_inner(
+    config: &Config,
+    interface: &str,
+    seconds: u64,
+    mut mode: ServerMode,
+) -> io::Result<()> {
     config.validate()?;
     let scope = interface_index(interface)?;
     let address = fs_address(interface, config)?;
@@ -329,57 +491,299 @@ pub async fn serve(config: &Config, interface: &str, seconds: u64) -> io::Result
             flags: (RECEIVER_FLAGS | SUPPORTS_DVZIP) & !SUPPORTS_URL,
         })
         .await?;
-    println!(
-        "{}",
-        json!({"event":"listening", "interface":interface, "address":address.to_string(),
-            "port":AIRDROP_PORT, "seconds":seconds, "accept_files":true})
-    );
+    if let ServerMode::Controlled { events, .. } = &mode {
+        if let Err(error) = send_app(events, AppEvent::Discoverable) {
+            let _ = tokio::time::timeout(Duration::from_secs(2), registration.withdraw()).await;
+            return Err(error);
+        }
+    } else {
+        println!(
+            "{}",
+            json!({"event":"listening", "interface":interface, "address":address.to_string(),
+                "port":AIRDROP_PORT, "seconds":seconds, "accept_files":true})
+        );
+    }
     let (events, mut event_rx) = mpsc::unbounded_channel();
+    let mut controls = std::collections::HashMap::new();
     let mut connections = JoinSet::new();
+    let mut active = None;
+    let mut stopping = false;
+    let mut next_id = 1_u64;
     let deadline = tokio::time::sleep(Duration::from_secs(seconds));
     tokio::pin!(deadline);
+    let mut result = Ok(());
     loop {
         tokio::select! {
             _ = &mut deadline => break,
-            result = tokio::signal::ctrl_c() => { result?; break; },
-            accepted = listener.accept() => {
+            signal = tokio::signal::ctrl_c() => {
+                if let Err(error) = signal {
+                    result = Err(error);
+                    break;
+                }
+                stopping = true;
+                match begin_controlled_shutdown(active, &controls).await {
+                    Ok(true) => break,
+                    Ok(false) => {},
+                    Err(error) => { result = Err(error); break; },
+                }
+            },
+            action = next_action(&mut mode) => {
+                match action {
+                    Some(UiAction::Accept(id) | UiAction::Decline(id)) => {
+                        let accept = matches!(action, Some(UiAction::Accept(_)));
+                        if active.is_some_and(|active: ActiveTransfer| {
+                            active.id == id && active.stage == TransferStage::Prompt
+                        }) && let Some(control) = controls.get(&id) {
+                            let _ = control.send(ConnectionCommand::Answer(accept, None));
+                        }
+                    }
+                    Some(UiAction::Exit { .. }) | None => {
+                        stopping = true;
+                        match begin_controlled_shutdown(active, &controls).await {
+                            Ok(true) => break,
+                            Ok(false) => {},
+                            Err(error) => { result = Err(error); break; },
+                        }
+                    }
+                }
+            },
+            accepted = listener.accept(), if !stopping => {
                 match accepted {
                     Ok((stream, _)) if connections.len() < MAX_CONNECTIONS => {
+                        let id = next_id;
+                        next_id = next_id.wrapping_add(1).max(1);
                         let acceptor = acceptor.clone();
                         let events = events.clone();
                         let config = config.clone();
-                        connections.spawn(async move {
-                            if let Err(error) = connection(stream, acceptor, config, events.clone()).await {
-                                let _ = events.send(json!({"event":"connection_failed", "kind":error.kind().to_string(), "error":error.to_string()}));
+                        let policy = match &mode {
+                            ServerMode::Automatic => ConnectionPolicy::Automatic,
+                            ServerMode::Controlled { .. } => {
+                                let (commands, command_rx) = mpsc::unbounded_channel();
+                                controls.insert(id, commands);
+                                ConnectionPolicy::Controlled { commands: command_rx }
                             }
+                        };
+                        connections.spawn(async move {
+                            let outcome = connection(stream, acceptor, config, id, policy, events.clone()).await;
+                            if let Err(error) = outcome {
+                                let _ = events.send(ConnectionEvent {
+                                    id,
+                                    kind: ConnectionEventKind::ConnectionFailed { error },
+                                });
+                            }
+                            id
                         });
                     }
                     Ok(_) => {
-                        let _ = events.send(json!({"event":"connection_refused", "reason":"capacity"}));
+                        let _ = events.send(ConnectionEvent { id: 0, kind: ConnectionEventKind::Refused });
                     }
                     Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
                 }
             }
-            Some(event) = event_rx.recv() => println!("{event}"),
-            Some(_) = connections.join_next(), if !connections.is_empty() => {},
+            Some(event) = event_rx.recv() => {
+                match &mode {
+                    ServerMode::Automatic => {
+                        if let Some(value) = event.into_json() {
+                            println!("{value}");
+                        }
+                    }
+                    ServerMode::Controlled { events, .. } => {
+                        match handle_controlled_event(event, &mut active, &controls, stopping, events) {
+                            Ok(true) => break,
+                            Ok(false) => {},
+                            Err(error) => { result = Err(error); break; },
+                        }
+                    }
+                }
+            },
+            Some(joined) = connections.join_next(), if !connections.is_empty() => {
+                if let Ok(id) = joined {
+                    controls.remove(&id);
+                    if active.is_some_and(|active| active.id == id) {
+                        active = None;
+                        if stopping {
+                            break;
+                        }
+                        if let ServerMode::Controlled { events, .. } = &mode
+                            && let Err(error) = send_app(events, AppEvent::Failed {
+                                message: "The sender closed the connection".into(),
+                                fatal: false,
+                            })
+                        {
+                            result = Err(error);
+                            break;
+                        }
+                    }
+                }
+            },
         }
     }
     drop(events);
-    while let Ok(event) = event_rx.try_recv() {
-        println!("{event}");
+    if matches!(mode, ServerMode::Automatic) {
+        while let Ok(event) = event_rx.try_recv() {
+            if let Some(value) = event.into_json() {
+                println!("{value}");
+            }
+        }
     }
     connections.abort_all();
     while connections.join_next().await.is_some() {}
-    match tokio::time::timeout(Duration::from_secs(2), registration.withdraw()).await {
-        Ok(result) => result?,
-        Err(_) => {
-            return Err(io::Error::new(
+    let withdrawn =
+        match tokio::time::timeout(Duration::from_secs(2), registration.withdraw()).await {
+            Ok(result) => result,
+            Err(_) => Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "mDNS withdrawal timed out",
-            ));
+            )),
+        };
+    result.and(withdrawn)
+}
+
+async fn next_action(mode: &mut ServerMode) -> Option<UiAction> {
+    match mode {
+        ServerMode::Controlled {
+            actions: Some(actions),
+            ..
+        } => {
+            let action = actions.recv().await;
+            if action.is_none()
+                && let ServerMode::Controlled { actions, .. } = mode
+            {
+                *actions = None;
+            }
+            action
         }
+        _ => std::future::pending().await,
     }
-    Ok(())
+}
+
+fn send_app(events: &mpsc::UnboundedSender<AppEvent>, event: AppEvent) -> io::Result<()> {
+    events
+        .send(event)
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "application event loop closed"))
+}
+
+fn handle_controlled_event(
+    event: ConnectionEvent,
+    active: &mut Option<ActiveTransfer>,
+    controls: &std::collections::HashMap<u64, mpsc::UnboundedSender<ConnectionCommand>>,
+    stopping: bool,
+    events: &mpsc::UnboundedSender<AppEvent>,
+) -> io::Result<bool> {
+    let id = event.id;
+    let is_active = active.is_some_and(|active| active.id == id);
+    let mut terminal = false;
+    let update = match event.kind {
+        ConnectionEventKind::Request { incoming, .. } => {
+            if active.is_none() && !stopping {
+                *active = Some(ActiveTransfer {
+                    id,
+                    stage: TransferStage::Prompt,
+                });
+                Some(AppEvent::Incoming(incoming))
+            } else {
+                if let Some(control) = controls.get(&id) {
+                    let _ = control.send(ConnectionCommand::Answer(false, None));
+                }
+                eprintln!("paperdrop: declined concurrent transfer request on connection {id}");
+                None
+            }
+        }
+        ConnectionEventKind::Declined if is_active => {
+            terminal = true;
+            Some(AppEvent::TransferDeclined)
+        }
+        ConnectionEventKind::Withdrawn if is_active => {
+            terminal = true;
+            Some(AppEvent::Failed {
+                message: "The sender withdrew the transfer request".into(),
+                fatal: false,
+            })
+        }
+        ConnectionEventKind::Receiving if is_active => {
+            if let Some(active) = active.as_mut() {
+                active.stage = TransferStage::Receiving;
+            }
+            Some(AppEvent::TransferStarted)
+        }
+        ConnectionEventKind::Progress(progress) if is_active => Some(AppEvent::Progress(progress)),
+        ConnectionEventKind::Finalizing if is_active => {
+            if let Some(active) = active.as_mut() {
+                active.stage = TransferStage::Finalizing;
+            }
+            Some(AppEvent::Finalizing)
+        }
+        ConnectionEventKind::Completed(completed) if is_active => {
+            terminal = true;
+            Some(AppEvent::Completed(completed))
+        }
+        ConnectionEventKind::Failed { error, .. } if is_active => {
+            terminal = true;
+            Some(AppEvent::Failed {
+                message: error.to_string(),
+                fatal: false,
+            })
+        }
+        ConnectionEventKind::Closed if is_active => {
+            terminal = true;
+            Some(AppEvent::Failed {
+                message: "The sender closed the connection".into(),
+                fatal: false,
+            })
+        }
+        ConnectionEventKind::ConnectionFailed { error } if is_active => {
+            terminal = true;
+            Some(AppEvent::Failed {
+                message: error.to_string(),
+                fatal: false,
+            })
+        }
+        ConnectionEventKind::ConnectionFailed { error } => {
+            eprintln!("paperdrop: connection {id} failed: {error}");
+            None
+        }
+        ConnectionEventKind::Refused => {
+            eprintln!("paperdrop: refused a connection above the capacity limit");
+            None
+        }
+        _ => None,
+    };
+    if terminal {
+        *active = None;
+    }
+    if !stopping && let Some(update) = update {
+        send_app(events, update)?;
+    }
+    Ok(stopping && terminal)
+}
+
+async fn begin_controlled_shutdown(
+    active: Option<ActiveTransfer>,
+    controls: &std::collections::HashMap<u64, mpsc::UnboundedSender<ConnectionCommand>>,
+) -> io::Result<bool> {
+    let Some(active) = active else {
+        return Ok(true);
+    };
+    if active.stage == TransferStage::Finalizing {
+        return Ok(false);
+    }
+    let Some(control) = controls.get(&active.id) else {
+        return Ok(true);
+    };
+    let (acknowledged, acknowledgement) = tokio::sync::oneshot::channel();
+    let command = match active.stage {
+        TransferStage::Prompt => ConnectionCommand::Answer(false, Some(acknowledged)),
+        TransferStage::Receiving => ConnectionCommand::Cancel(Some(acknowledged)),
+        TransferStage::Finalizing => unreachable!(),
+    };
+    if control.send(command).is_err() {
+        return Ok(true);
+    }
+    tokio::time::timeout(Duration::from_secs(2), acknowledgement)
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "connection shutdown timed out"))?
+        .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "connection shutdown failed"))?;
+    Ok(true)
 }
 
 fn interface_index(interface: &str) -> io::Result<u32> {
@@ -446,7 +850,9 @@ async fn connection(
     stream: TcpStream,
     acceptor: TlsAcceptor,
     config: Config,
-    events: mpsc::UnboundedSender<serde_json::Value>,
+    id: u64,
+    mut policy: ConnectionPolicy,
+    events: mpsc::UnboundedSender<ConnectionEvent>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
     let mut tls = tokio::time::timeout(HANDSHAKE_TIMEOUT, acceptor.accept(stream))
@@ -458,56 +864,107 @@ async fn connection(
     let mut idle = Instant::now() + IDLE_TIMEOUT;
     let mut receiving = false;
     let mut eof = false;
+    let mut answer_ack: Option<tokio::sync::oneshot::Sender<()>> = None;
     let mut window = (0_u64, Instant::now() + RATE_WINDOW);
     loop {
         while let Some(event) = session.poll() {
-            match event {
+            let update = match event {
                 TransferEvent::Protocol(Event::Transmit(bytes)) => {
                     tls.write_all(&bytes).await?;
                     tls.flush().await?;
+                    None
                 }
                 TransferEvent::Protocol(Event::SetTimer(after)) => {
                     timer = after.map(|duration| Instant::now() + duration);
+                    None
                 }
-                TransferEvent::Protocol(Event::Ask(_)) => {
-                    let accepted = session.answer(true).is_ok();
-                    let _ = events.send(json!({"event":"request", "accepted":accepted}));
+                TransferEvent::Protocol(Event::Ask(ask)) => {
+                    let incoming = describe_ask(id, &ask, config.max_transfer_bytes);
+                    let accepted = match policy {
+                        ConnectionPolicy::Automatic => session.answer(true).is_ok(),
+                        ConnectionPolicy::Controlled { .. } => false,
+                    };
+                    Some(ConnectionEventKind::Request { incoming, accepted })
+                }
+                TransferEvent::Protocol(Event::AskWithdrawn) => {
+                    Some(ConnectionEventKind::Withdrawn)
                 }
                 TransferEvent::Protocol(Event::Close) => {
+                    let _ = events.send(ConnectionEvent {
+                        id,
+                        kind: ConnectionEventKind::Closed,
+                    });
                     let _ = tls.shutdown().await;
                     return Ok(());
                 }
-                TransferEvent::Protocol(_) => {}
+                TransferEvent::Protocol(_) => None,
                 TransferEvent::Receiving => {
                     receiving = true;
                     window = (0, Instant::now() + RATE_WINDOW);
-                    let _ = events.send(json!({"event":"upload_started"}));
+                    Some(ConnectionEventKind::Receiving)
                 }
-                TransferEvent::Progress(progress) => {
-                    let _ = events.send(json!({"event":"progress",
-                        "received_bytes":progress.received_bytes,
-                        "expected_bytes":progress.expected_bytes,
-                        "current_file":progress.current_file,
-                        "file_index":progress.file_index,
-                        "file_count":progress.file_count}));
-                }
-                TransferEvent::Finalizing => {
-                    let _ = events.send(json!({"event":"finalizing"}));
-                }
+                TransferEvent::Progress(progress) => Some(ConnectionEventKind::Progress(progress)),
+                TransferEvent::Finalizing => Some(ConnectionEventKind::Finalizing),
                 TransferEvent::Completed(completed) => {
                     receiving = false;
-                    let _ = events.send(json!({"event":"received", "files":completed.files.len(),
-                        "names":completed.files, "total_bytes":completed.total_bytes}));
+                    Some(ConnectionEventKind::Completed(completed))
                 }
                 TransferEvent::Failed { published, error } => {
-                    let _ = events.send(json!({"event":"transfer_failed", "published":published,
-                        "kind":error.kind().to_string(), "error":error.to_string()}));
+                    let _ = events.send(ConnectionEvent {
+                        id,
+                        kind: ConnectionEventKind::Failed {
+                            published,
+                            error: io::Error::new(error.kind(), error.to_string()),
+                        },
+                    });
                     let _ = tls.shutdown().await;
                     return Err(error);
                 }
+            };
+            if let Some(kind) = update {
+                let _ = events.send(ConnectionEvent { id, kind });
             }
         }
+        if let Some(acknowledged) = answer_ack.take() {
+            let _ = acknowledged.send(());
+        }
         tokio::select! {
+            command = next_command(&mut policy) => {
+                match command {
+                    Some(ConnectionCommand::Answer(accept, acknowledged)) => {
+                        match session.answer(accept) {
+                            Ok(()) if !accept => {
+                                let _ = events.send(ConnectionEvent { id, kind: ConnectionEventKind::Declined });
+                            }
+                            Err(error) if accept && error.kind() == io::ErrorKind::InvalidData => {
+                                let _ = events.send(ConnectionEvent { id, kind: ConnectionEventKind::Declined });
+                            }
+                            Err(error) if error.kind() == io::ErrorKind::Other => {
+                                if let Some(acknowledged) = acknowledged {
+                                    let _ = acknowledged.send(());
+                                }
+                                continue;
+                            }
+                            Err(error) => return Err(error),
+                            Ok(()) => {}
+                        }
+                        answer_ack = acknowledged;
+                    }
+                    Some(ConnectionCommand::Cancel(acknowledged)) => {
+                        session.cancel();
+                        let _ = tls.shutdown().await;
+                        if let Some(acknowledged) = acknowledged {
+                            let _ = acknowledged.send(());
+                        }
+                        return Ok(());
+                    }
+                    None => {
+                        session.cancel();
+                        let _ = tls.shutdown().await;
+                        return Ok(());
+                    }
+                }
+            }
             read = tls.read(&mut buffer), if !eof => {
                 match read {
                     Ok(0) => { eof = true; session.eof(); },
@@ -518,6 +975,7 @@ async fn connection(
                             window.0 += size as u64;
                             if now >= window.1 {
                                 if window.0 < MIN_UPLOAD_BYTES {
+                                    session.cancel();
                                     return Err(io::Error::new(io::ErrorKind::TimedOut, "upload too slow"));
                                 }
                                 window = (0, now + RATE_WINDOW);
@@ -537,6 +995,13 @@ async fn connection(
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "connection idle"));
             }
         }
+    }
+}
+
+async fn next_command(policy: &mut ConnectionPolicy) -> Option<ConnectionCommand> {
+    match policy {
+        ConnectionPolicy::Controlled { commands } => commands.recv().await,
+        ConnectionPolicy::Automatic => std::future::pending().await,
     }
 }
 
@@ -675,7 +1140,15 @@ mod tcp_tests {
         let (events, _) = mpsc::unbounded_channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
-            connection(stream, acceptor, config, events).await
+            connection(
+                stream,
+                acceptor,
+                config,
+                1,
+                ConnectionPolicy::Automatic,
+                events,
+            )
+            .await
         });
         let stream = TcpStream::connect(address).await.unwrap();
         let connector = tokio_rustls::TlsConnector::from(tls::client_config(None).unwrap());
@@ -697,6 +1170,78 @@ mod tcp_tests {
         assert_eq!(
             std::fs::read(destination.path().join("book.epub")).unwrap(),
             b"native network loop fixture"
+        );
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn controlled_upload_waits_for_touch_acceptance() {
+        let source = tempfile::tempdir().unwrap();
+        let destination = tempfile::tempdir().unwrap();
+        let file = source.path().join("controlled.txt");
+        std::fs::write(&file, b"touch-controlled transfer").unwrap();
+        let (offer, mut archive, _) = prepare(&[file], Compressor::Gzip).unwrap();
+        let mut body = Vec::new();
+        archive.read_to_end(&mut body).unwrap();
+        let identity = Identity::generate().unwrap();
+        let acceptor = TlsAcceptor::from(tls_config(&identity).unwrap());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = Config {
+            destination: destination.path().into(),
+            max_transfer_bytes: 1024,
+            ..Config::default()
+        };
+        let (events, mut event_rx) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::unbounded_channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            connection(
+                stream,
+                acceptor,
+                config,
+                42,
+                ConnectionPolicy::Controlled {
+                    commands: command_rx,
+                },
+                events,
+            )
+            .await
+        });
+        let stream = TcpStream::connect(address).await.unwrap();
+        let connector = tokio_rustls::TlsConnector::from(tls::client_config(None).unwrap());
+        let mut stream = connector.connect(tls::server_name(), stream).await.unwrap();
+        let sender = sender::Config::new("touch fixture", "abcdef123456");
+        stream
+            .write_all(&ask_request(&sender, "fixture", &offer))
+            .await
+            .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), response(&mut stream))
+                .await
+                .is_err()
+        );
+        let request = event_rx.recv().await.unwrap();
+        assert_eq!(request.id, 42);
+        assert!(
+            matches!(request.kind, ConnectionEventKind::Request { ref incoming, .. }
+            if incoming.sender == "touch fixture" && incoming.acceptable)
+        );
+        commands
+            .send(ConnectionCommand::Answer(true, None))
+            .unwrap();
+        let answer = response(&mut stream).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 200"), "{answer:?}");
+        stream
+            .write_all(&upload_head("fixture", Compressor::Gzip, body.len() as u64))
+            .await
+            .unwrap();
+        stream.write_all(&body).await.unwrap();
+        let answer = response(&mut stream).await.unwrap();
+        assert!(answer.starts_with(b"HTTP/1.1 200"), "{answer:?}");
+        assert_eq!(
+            std::fs::read(destination.path().join("controlled.txt")).unwrap(),
+            b"touch-controlled transfer"
         );
         server.abort();
     }
