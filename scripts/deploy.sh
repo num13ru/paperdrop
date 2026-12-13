@@ -116,8 +116,9 @@ elif [[ $1 == update ]]; then
         echo 'The installed UI binary does not match its checksum; update refused.' >&2
         exit 1
     fi
-    mtp cp "$backup_source" "$previous" --replace
-    mtp cp "$backup_source.sha256" "$previous.sha256" --replace
+    # Kindle MTP can reject large remote copies; upload the verified backup instead.
+    replace_remote "$scratch/old-app" "$previous"
+    replace_remote "$scratch/old-app.sha256" "$previous.sha256"
     mtp get "$previous" "$scratch/previous-app"
     cmp "$scratch/old-app" "$scratch/previous-app"
     mtp rm --yes "$next" >/dev/null 2>&1 || true
@@ -146,10 +147,18 @@ elif [[ $1 == rollback ]]; then
         echo 'The retained UI binary does not match its checksum; rollback refused.' >&2
         exit 1
     fi
-    mtp cp "$active" "$rolled_back" --replace
-    mtp cp "$active.sha256" "$rolled_back.sha256" --replace
-    mtp cp "$previous" "$active" --replace
-    mtp cp "$previous.sha256" "$active.sha256" --replace
+    mtp get "$active" "$scratch/replaced-app"
+    mtp get "$active.sha256" "$scratch/replaced-app.sha256"
+    replaced_digest=$(digest "$scratch/replaced-app")
+    expected_replaced=$(cat "$scratch/replaced-app.sha256")
+    if [[ ! $expected_replaced =~ ^[0-9a-f]{64}$ || ${replaced_digest%% *} != "$expected_replaced" ]]; then
+        echo 'The active UI binary does not match its checksum; rollback refused.' >&2
+        exit 1
+    fi
+    replace_remote "$scratch/replaced-app" "$rolled_back"
+    replace_remote "$scratch/replaced-app.sha256" "$rolled_back.sha256"
+    replace_remote "$scratch/rollback-app" "$active"
+    replace_remote "$scratch/rollback-app.sha256" "$active.sha256"
     mtp get "$active" "$scratch/restored-app"
     restored_digest=$(digest "$scratch/restored-app")
     [[ ${restored_digest%% *} == "$expected_rollback" ]]
