@@ -9,8 +9,9 @@ base=/mnt/us/paperdrop
 mkdir -p "$base"
 run=$(mktemp -d "$base/run.XXXXXX")
 binary=$bin_dir/paperdrop
+app_binary=$bin_dir/paperdrop.app
 mode=${1:-check}
-case "$mode" in check|receive|recover) ;; *) exit 2 ;; esac
+case "$mode" in check|receive|recover|app) ;; *) exit 2 ;; esac
 
 show_status() {
     printf '%s\n' "$1" > "$base/app-status.txt"
@@ -24,27 +25,34 @@ case "$mode" in
     check) show_status 'Checking capabilities' ;;
     receive) show_status 'Receiving for 120 seconds; do not AirDrop yet' ;;
     recover) show_status 'Recovering interrupted receive' ;;
+    app) show_status 'Starting PaperDrop; EXIT restores the Kindle interface' ;;
 esac
 
 check() {
-    expected=$(cat "$bin_dir/paperdrop.sha256") || return
+    checked_binary=${1:-$binary}
+    checked_hash=$checked_binary.sha256
+    expected=$(cat "$checked_hash") || return
     if command -v sha256sum >/dev/null 2>&1; then
-        actual=$(sha256sum < "$binary") || return
+        actual=$(sha256sum < "$checked_binary") || return
     else
-        actual=$(busybox sha256sum < "$binary") || return
+        actual=$(busybox sha256sum < "$checked_binary") || return
     fi
     if [ "${actual%% *}" != "$expected" ]; then
         echo 'PaperDrop binary checksum mismatch' >&2
         return 1
     fi
-    [ -x "$binary" ] || chmod +x "$binary" || return
-    "$binary" --version && "$binary" capabilities && "$binary" doctor
+    [ -x "$checked_binary" ] || chmod +x "$checked_binary" || return
+    "$checked_binary" --version && "$checked_binary" capabilities && "$checked_binary" doctor
 }
 
 result=0
 if [ "$mode" = receive ]; then
     {
         check && "$binary" --config "$bin_dir/receive.json" receive && "$binary" doctor
+    } > "$run/report.log" 2>&1 || result=$?
+elif [ "$mode" = app ]; then
+    {
+        check "$app_binary" && "$app_binary" --config "$bin_dir/receive.json" app && "$app_binary" doctor
     } > "$run/report.log" 2>&1 || result=$?
 elif [ "$mode" = recover ]; then
     {
@@ -64,6 +72,7 @@ if [ "$result" -eq 0 ]; then
         check) show_status 'Check finished; reconnect USB for the report' ;;
         receive) show_status 'Receive finished; reconnect USB for the report' ;;
         recover) show_status 'Recovery finished; reconnect USB for the report' ;;
+        app) show_status 'PaperDrop exited; Kindle interface restored' ;;
     esac
 else
     show_status 'PaperDrop command failed; reconnect USB for the report'

@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 || ! $2 =~ ^(0x[[:xdigit:]]+|[0-9]+)$ || ! $1 =~ ^(install|fetch)$ ]]; then
-    echo 'Usage: bash scripts/deploy.sh <install|fetch> <Kindle USB location>' >&2
+if [[ $# != 2 || ! $2 =~ ^(0x[[:xdigit:]]+|[0-9]+)$ || ! $1 =~ ^(install|update|rollback|fetch)$ ]]; then
+    echo 'Usage: bash scripts/deploy.sh <install|update|rollback|fetch> <Kindle USB location>' >&2
     exit 2
 fi
 location=$2
@@ -28,27 +28,46 @@ mtp() {
     mtp-rs "$action" --location "$location" "$@"
 }
 
-if [[ $1 == install ]]; then
+digest() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum < "$1"
+    else
+        shasum -a 256 < "$1"
+    fi
+}
+
+verify_payload() {
     if [[ ! -s $binary ]] || ! sh scripts/check-elf.sh "$binary" >/dev/null; then
         echo 'Build the static Kindle ARMv7 release first.' >&2
         exit 1
     fi
+    local index module actual
     for index in "${!modules[@]}"; do
         module=${modules[$index]}
         if [[ ! -s $module ]]; then
             echo "Build and verify the firmware-matched helpers first: $module" >&2
             exit 1
         fi
-        if command -v sha256sum >/dev/null 2>&1; then
-            digest=$(sha256sum < "$module")
-        else
-            digest=$(shasum -a 256 < "$module")
-        fi
-        if [[ ${digest%% *} != "${module_hashes[$index]}" ]]; then
+        actual=$(digest "$module")
+        if [[ ${actual%% *} != "${module_hashes[$index]}" ]]; then
             echo "Refusing an unreviewed helper artifact: $module" >&2
             exit 1
         fi
     done
+}
+
+replace_remote() {
+    local source=$1 remote=$2
+    mtp rm --yes "$remote.next" >/dev/null 2>&1 || true
+    mtp put "$source" "$remote.next" --verify
+    mtp mv "$remote.next" "$remote" --replace
+}
+
+if [[ $1 == install || $1 == update ]]; then
+    verify_payload
+fi
+
+if [[ $1 == install ]]; then
     mtp ls --json /extensions > "$scratch/extensions.json"
     if ! python3 -c '
 import json, sys
@@ -58,16 +77,14 @@ with open(sys.argv[1]) as source:
         echo 'Cannot confirm that the PaperDrop extension path is unused.' >&2
         exit 1
     fi
-    if command -v sha256sum >/dev/null 2>&1; then
-        digest=$(sha256sum < "$binary")
-    else
-        digest=$(shasum -a 256 < "$binary")
-    fi
-    printf '%s\n' "${digest%% *}" > "$scratch/paperdrop.sha256"
+    binary_digest=$(digest "$binary")
+    printf '%s\n' "${binary_digest%% *}" > "$scratch/paperdrop.sha256"
     mtp mkdir "$extension"
     mtp mkdir "$extension/bin"
     mtp put "$binary" "$extension/bin/paperdrop" --verify
     mtp put "$scratch/paperdrop.sha256" "$extension/bin/paperdrop.sha256" --verify
+    mtp put "$binary" "$extension/bin/paperdrop.app" --verify
+    mtp put "$scratch/paperdrop.sha256" "$extension/bin/paperdrop.app.sha256" --verify
     mtp put "$bundle/bin/run.sh" "$extension/bin/run.sh" --verify
     mtp put "$bundle/bin/status.sh" "$extension/bin/status.sh" --verify
     for module in "${modules[@]}"; do
@@ -79,7 +96,62 @@ with open(sys.argv[1]) as source:
     mtp put "$bundle/receive.json" "$extension/bin/receive.json" --verify
     mtp put "$bundle/config.xml" "$extension/config.xml" --verify
     mtp put "$bundle/menu.json" "$extension/menu.json" --verify
-    echo 'Unplug USB, then select PaperDrop → Check capabilities in KUAL.'
+    echo 'Unplug USB, then select PaperDrop → Launch PaperDrop in KUAL.'
+elif [[ $1 == update ]]; then
+    active=$extension/bin/paperdrop.app
+    previous=$extension/bin/paperdrop.app.previous
+    next=$extension/bin/paperdrop.app.next
+    binary_digest=$(digest "$binary")
+    printf '%s\n' "${binary_digest%% *}" > "$scratch/paperdrop.app.sha256"
+    if ! { mtp get "$active" "$scratch/old-app" && mtp get "$active.sha256" "$scratch/old-app.sha256"; }; then
+        # Bootstrap the separate UI slot from an existing diagnostic install.
+        mtp get "$extension/bin/paperdrop" "$scratch/old-app"
+        mtp get "$extension/bin/paperdrop.sha256" "$scratch/old-app.sha256"
+    fi
+    old_digest=$(digest "$scratch/old-app")
+    expected_old=$(cat "$scratch/old-app.sha256")
+    if [[ ! $expected_old =~ ^[0-9a-f]{64}$ || ${old_digest%% *} != "$expected_old" ]]; then
+        echo 'The installed UI binary does not match its checksum; update refused.' >&2
+        exit 1
+    fi
+    mtp cp "$active" "$previous" --replace
+    mtp cp "$active.sha256" "$previous.sha256" --replace
+    mtp get "$previous" "$scratch/previous-app"
+    cmp "$scratch/old-app" "$scratch/previous-app"
+    mtp rm --yes "$next" >/dev/null 2>&1 || true
+    mtp rm --yes "$next.sha256" >/dev/null 2>&1 || true
+    mtp put "$binary" "$next" --verify
+    mtp put "$scratch/paperdrop.app.sha256" "$next.sha256" --verify
+    # Update the checksum first: an interrupted activation fails closed.
+    mtp mv "$next.sha256" "$active.sha256" --replace
+    mtp mv "$next" "$active" --replace
+    mtp get "$active" "$scratch/activated-app"
+    activated_digest=$(digest "$scratch/activated-app")
+    [[ ${activated_digest%% *} == "${binary_digest%% *}" ]]
+    replace_remote "$bundle/bin/run.sh" "$extension/bin/run.sh"
+    replace_remote "$bundle/bin/status.sh" "$extension/bin/status.sh"
+    replace_remote "$bundle/menu.json" "$extension/menu.json"
+    echo 'UI updated. The previous UI and original diagnostic binary were retained.'
+elif [[ $1 == rollback ]]; then
+    active=$extension/bin/paperdrop.app
+    previous=$extension/bin/paperdrop.app.previous
+    rolled_back=$extension/bin/paperdrop.app.rolled-back
+    mtp get "$previous" "$scratch/rollback-app"
+    mtp get "$previous.sha256" "$scratch/rollback-app.sha256"
+    rollback_digest=$(digest "$scratch/rollback-app")
+    expected_rollback=$(cat "$scratch/rollback-app.sha256")
+    if [[ ! $expected_rollback =~ ^[0-9a-f]{64}$ || ${rollback_digest%% *} != "$expected_rollback" ]]; then
+        echo 'The retained UI binary does not match its checksum; rollback refused.' >&2
+        exit 1
+    fi
+    mtp cp "$active" "$rolled_back" --replace
+    mtp cp "$active.sha256" "$rolled_back.sha256" --replace
+    mtp cp "$previous" "$active" --replace
+    mtp cp "$previous.sha256" "$active.sha256" --replace
+    mtp get "$active" "$scratch/restored-app"
+    restored_digest=$(digest "$scratch/restored-app")
+    [[ ${restored_digest%% *} == "$expected_rollback" ]]
+    echo 'Previous UI restored. All diagnostic, previous, and replaced UI binaries remain available.'
 else
     data=/paperdrop
     mtp get "$data/latest-run.txt" "$scratch/latest-run.txt"

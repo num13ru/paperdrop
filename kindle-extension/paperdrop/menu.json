@@ -3,6 +3,7 @@
     {
       "name": "PaperDrop",
       "items": [
+        { "name": "Launch PaperDrop", "action": "sh bin/run.sh app" },
         { "name": "Check capabilities", "action": "sh bin/run.sh" },
         { "name": "Receive for 120 seconds", "action": "sh bin/run.sh receive" },
         { "name": "Recover interrupted receive", "action": "sh bin/run.sh recover" },
