@@ -1,4 +1,4 @@
-//! Linux readiness waits over touch, a coalescing eventfd, and optional power events.
+//! Linux readiness waits over touch, a coalescing eventfd, power, and the X11 cover.
 
 use std::io;
 use std::os::fd::{AsRawFd, BorrowedFd, FromRawFd, OwnedFd, RawFd};
@@ -36,6 +36,7 @@ pub struct Ready {
     pub notified: bool,
     pub deadline_elapsed: bool,
     pub power: Option<Readiness>,
+    pub window: Readiness,
 }
 
 #[derive(Debug)]
@@ -68,17 +69,27 @@ impl EventWait {
         deadline: Option<Instant>,
         power: Option<BorrowedFd<'_>>,
     ) -> io::Result<Ready> {
-        self.wait_with_poll(deadline, power, system_poll)
+        self.wait_with_window(deadline, power, None)
+    }
+
+    pub fn wait_with_window(
+        &self,
+        deadline: Option<Instant>,
+        power: Option<BorrowedFd<'_>>,
+        window: Option<BorrowedFd<'_>>,
+    ) -> io::Result<Ready> {
+        self.wait_with_poll(deadline, power, window, system_poll)
     }
 
     fn wait_with_poll<P>(
         &self,
         deadline: Option<Instant>,
         power: Option<BorrowedFd<'_>>,
+        window: Option<BorrowedFd<'_>>,
         mut poll: P,
     ) -> io::Result<Ready>
     where
-        P: FnMut(&mut [libc::pollfd; 3], libc::c_int) -> io::Result<libc::c_int>,
+        P: FnMut(&mut [libc::pollfd; 4], libc::c_int) -> io::Result<libc::c_int>,
     {
         loop {
             let mut descriptors = [
@@ -94,6 +105,11 @@ impl EventWait {
                 },
                 libc::pollfd {
                     fd: power.map_or(-1, |fd| fd.as_raw_fd()),
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: window.map_or(-1, |fd| fd.as_raw_fd()),
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -122,13 +138,15 @@ impl EventWait {
             }
             let input = Readiness::from_revents(descriptors[0].revents);
             let notified = self.take_notification(descriptors[1].revents)?;
+            let window = Readiness::from_revents(descriptors[3].revents);
             let deadline_elapsed = deadline.is_some_and(|deadline| Instant::now() >= deadline);
-            if input.any() || notified || deadline_elapsed {
+            if input.any() || notified || deadline_elapsed || window.any() {
                 return Ok(Ready {
                     input,
                     notified,
                     deadline_elapsed,
                     power: None,
+                    window,
                 });
             }
         }
@@ -226,10 +244,10 @@ fn validate_fd(fd: RawFd) -> io::Result<()> {
 }
 
 fn system_poll(
-    descriptors: &mut [libc::pollfd; 3],
+    descriptors: &mut [libc::pollfd; 4],
     timeout: libc::c_int,
 ) -> io::Result<libc::c_int> {
-    // SAFETY: all three pollfd entries remain live and writable for this call.
+    // SAFETY: all pollfd entries remain live and writable for this call.
     let result = unsafe {
         libc::poll(
             descriptors.as_mut_ptr(),
@@ -382,7 +400,7 @@ mod tests {
         let (input, _writer) = pipe_pair();
         let (waiter, _notifier) = EventWait::new(input.as_raw_fd()).unwrap();
         let ready = waiter
-            .wait_with_poll(None, None, |descriptors, _| {
+            .wait_with_poll(None, None, None, |descriptors, _| {
                 descriptors[0].revents = libc::POLLIN | libc::POLLERR | libc::POLLHUP;
                 Ok(1)
             })
@@ -401,6 +419,7 @@ mod tests {
             .wait_with_poll(
                 Some(Instant::now() + Duration::from_secs(1)),
                 None,
+                None,
                 |fds, timeout| {
                     calls += 1;
                     if calls == 1 {
@@ -413,6 +432,19 @@ mod tests {
             .unwrap();
         assert_eq!(calls, 2);
         assert!(ready.input.readable);
+    }
+
+    #[test]
+    fn x11_readiness_wakes_the_ui() {
+        let (input, _input_writer) = pipe_pair();
+        let (window, window_writer) = pipe_pair();
+        let (waiter, _notifier) = EventWait::new(input.as_raw_fd()).unwrap();
+        write_byte(window_writer.as_raw_fd());
+        let ready = waiter
+            .wait_with_window(None, None, Some(window.as_fd()))
+            .unwrap();
+        assert!(ready.window.readable);
+        assert!(!ready.input.any());
     }
 
     #[test]

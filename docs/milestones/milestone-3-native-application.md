@@ -1,6 +1,6 @@
 # Milestone 3: native application status
 
-**Implementation and offline validation complete; Kindle UI acceptance pending.** No new full-screen or radio-changing Milestone 3 hardware test has been approved or executed. This page does not claim successful touch, E-Ink, power-transition, or graphical AirDrop behavior on the device.
+**Shelf repaint fix verified on the PW6.** On 13 December 2026, the operator confirmed the blinking was gone after testing the X11 window build on firmware 5.17.1.0.4. The installed binary was verified over USB at SHA-256 `21905dda1ce747d9de35455af5239ea9aa56cced4c74c09598c760e4e7154a6a`. Broader hardware acceptance remains open.
 
 ## Implemented scope
 
@@ -13,7 +13,7 @@
 - Progress counts uncompressed bytes only after successful staging writes. Offered uncompressed sizes determine the expected total; unknown totals use an indeterminate display.
 - Finalizing is distinct from publication completion. EXIT during reception requests bounded cancellation, while EXIT during finalization waits for the publication boundary rather than aborting it.
 - A separate Tokio worker owns native preparation, radio, receiver, and filesystem operations. The calling thread exclusively owns display and touch. Eventfd wakes the UI after channel publication.
-- PaperDrop refreshes only the bounding rectangle of changed pixels. Black-and-white transitions use partial DU. Changes involving gray pixels, such as a Kindle shelf repaint, use partial GC16. PaperDrop checks the visible framebuffer once per second for stock UI writes and uses full GC16 to restore the Kindle screen on exit. [PaperPad hardware evidence](https://github.com/num13ru/paperpad/blob/6e19eab8c21615f1aa2b792f81ab39aaf663b312/docs/archive/mxcfb-device-evidence.md#backgroundless-inputoutput-occlusion-trial-2026-11-13)
+- The native app maps a backgroundless fullscreen X11 `InputOutput` window on the stock PW6 display for stacking and clipping. It validates that the X11 root matches the framebuffer geometry before starting the receiver. The window signals exposure and releases its resources on disconnect. PaperDrop draws through HWTCON, uses partial DU for monochrome changes and partial GC16 for gray pixels, and restores the Kindle framebuffer on normal exit. Sleep and X11 window loss hand the screen back to firmware. [PaperPad hardware evidence](https://github.com/num13ru/paperpad/blob/a6b3fdebb6c68634a9bd4fc035dcaba5a8213b68/docs/archive/mxcfb-device-evidence.md#backgroundless-inputoutput-occlusion-trial-2026-11-13)
 - The interactive receiver pauses its 15-minute default idle countdown from acceptance through finalization. `NativeSession` renews 30-second RX, TX, and channel leases while the receiver worker is healthy and updates the independent recovery deadline after successful renewal. SIGINT/SIGTERM become EXIT requests. Kindle power observation can initiate shutdown and hand the display back to firmware.
 - KUAL includes **Launch PaperDrop** alongside diagnostics, timed receive, recovery, and status.
 

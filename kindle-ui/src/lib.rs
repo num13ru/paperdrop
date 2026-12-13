@@ -11,3 +11,5 @@ pub mod input;
 pub mod power;
 #[cfg(target_os = "linux")]
 pub mod wait;
+#[cfg(any(target_os = "linux", test))]
+pub mod window;

@@ -17,6 +17,7 @@ mod platform {
     use kindle_ui::input::Touch;
     use kindle_ui::power::{PowerEvent, PowerMonitor};
     use kindle_ui::wait::{EventNotifier, EventWait};
+    use kindle_ui::window::Window;
     use tokio::sync::mpsc;
 
     use crate::app::{App, AppEvent, Layout, Phase, UiAction};
@@ -26,7 +27,6 @@ mod platform {
     const IDLE_FRAME: Duration = Duration::from_secs(1);
     const PROGRESS_FRAME: Duration = Duration::from_millis(500);
     const PROGRESS_REFRESH: Duration = Duration::from_millis(300);
-    const DISPLAY_CHECK: Duration = Duration::from_secs(1);
 
     #[derive(Clone)]
     struct EventPublisher {
@@ -45,11 +45,21 @@ mod platform {
     }
 
     pub fn run(config: Config) -> io::Result<()> {
+        // On startup errors, let Display restore its snapshot before the cover closes.
+        let mut window;
         let mut display = Display::open().map_err(io::Error::other)?;
         let width = display.info().width;
         let height = display.info().height;
         let mut renderer = Renderer::new()?;
         let mut frame = Frame::new(width, height)?;
+        window = match Window::open(width, height) {
+            Ok(window) => Some(window),
+            Err(error) => {
+                display.leave_for_firmware();
+                return Err(io::Error::other(format!("open Kindle X11 cover: {error}")));
+            }
+        };
+        eprintln!("paperdrop: mapped backgroundless Kindle X11 cover ({width}x{height})");
         let startup = (|| -> io::Result<(Touch, EventWait, EventNotifier)> {
             let touch = Touch::open_exclusive(width, height).map_err(io::Error::other)?;
             let (wait, notifier) = EventWait::new(touch.raw_fd())?;
@@ -120,6 +130,7 @@ mod platform {
             event_rx,
             &actions,
             &mut power,
+            &mut window,
             &mut leave_for_firmware,
         );
         if loop_result.is_err() {
@@ -138,6 +149,7 @@ mod platform {
         } else {
             display.restore().map_err(io::Error::other)
         };
+        drop(window);
         combine(
             loop_result,
             combine(worker_result, combine(touch_result, display_result)),
@@ -158,6 +170,7 @@ mod platform {
         mut events: mpsc::UnboundedReceiver<AppEvent>,
         actions: &mpsc::UnboundedSender<UiAction>,
         power: &mut Option<PowerMonitor>,
+        window: &mut Option<Window>,
         leave_for_firmware: &mut bool,
     ) -> io::Result<()> {
         let mut full_redraw = false;
@@ -168,7 +181,6 @@ mod platform {
             .unwrap_or_else(Instant::now);
         let mut worker_done = false;
         let mut worker_error = None;
-        let mut next_display_check = Instant::now() + DISPLAY_CHECK;
         loop {
             let now = Instant::now();
             let mut deadline = app.next_deadline();
@@ -181,10 +193,11 @@ mod platform {
             if progress_dirty {
                 deadline = earliest(deadline, last_progress + PROGRESS_REFRESH);
             }
-            if !*leave_for_firmware {
-                deadline = earliest(deadline, next_display_check);
-            }
-            let ready = wait.wait(deadline, power.as_ref().map(PowerMonitor::fd))?;
+            let ready = wait.wait_with_window(
+                deadline,
+                power.as_ref().map(PowerMonitor::fd),
+                window.as_ref().map(Window::fd),
+            )?;
             if ready.power.is_some() {
                 let event = power
                     .as_mut()
@@ -194,6 +207,8 @@ mod platform {
                 *power = None;
                 if event == PowerEvent::EnteringSleep {
                     *leave_for_firmware = true;
+                    window.take();
+                    touch.release()?;
                     app.apply(AppEvent::Stopping, Instant::now());
                     let _ = actions.send(UiAction::Exit {
                         cancel_transfer: true,
@@ -201,7 +216,30 @@ mod platform {
                     full_redraw = false;
                 }
             }
-            if ready.input.any() {
+            if ready.window.any() {
+                let surface = window.as_mut().expect("X11 readiness requires a window");
+                match surface.events() {
+                    Ok(events)
+                        if !events.lost
+                            && !ready.window.error
+                            && !ready.window.hung_up
+                            && !ready.window.invalid =>
+                    {
+                        full_redraw |= events.exposed;
+                    }
+                    outcome => {
+                        *leave_for_firmware = true;
+                        window.take();
+                        if let Err(error) = touch.release() {
+                            eprintln!("paperdrop: release touch after losing X11 cover: {error}");
+                        }
+                        return Err(outcome.err().unwrap_or_else(|| {
+                            io::Error::new(io::ErrorKind::BrokenPipe, "Kindle X11 cover was lost")
+                        }));
+                    }
+                }
+            }
+            if !*leave_for_firmware && ready.input.any() {
                 if ready.input.readable {
                     for input in touch.drain()? {
                         let before = (app.phase(), app.confirm_exit);
@@ -296,37 +334,23 @@ mod platform {
                 progress_dirty = false;
                 continue;
             }
-            let check_display = Instant::now() >= next_display_check;
             if full_redraw {
                 present(display, renderer, frame, app, None)?;
                 full_redraw = false;
                 progress_dirty = false;
                 last_progress = Instant::now();
                 last_idle_frame = last_progress;
-                next_display_check = last_progress + DISPLAY_CHECK;
             } else if Instant::now() >= last_idle_frame + IDLE_FRAME && app.advance_animation() {
-                let region =
-                    (!check_display).then(|| Layout::new(frame.width(), frame.height()).animation);
-                present(display, renderer, frame, app, region)?;
+                let region = Layout::new(frame.width(), frame.height()).animation;
+                present(display, renderer, frame, app, Some(region))?;
                 last_idle_frame = Instant::now();
-                if check_display {
-                    next_display_check = last_idle_frame + DISPLAY_CHECK;
-                }
             } else {
                 progress_dirty |= app.advance_indeterminate();
                 if progress_dirty && last_progress.elapsed() >= PROGRESS_REFRESH {
-                    let region = (!check_display)
-                        .then(|| Layout::new(frame.width(), frame.height()).progress);
-                    present(display, renderer, frame, app, region)?;
+                    let region = Layout::new(frame.width(), frame.height()).progress;
+                    present(display, renderer, frame, app, Some(region))?;
                     progress_dirty = false;
                     last_progress = Instant::now();
-                } else if check_display {
-                    display
-                        .present_changed(frame.pixels(), frame.stride(), screen(frame))
-                        .map_err(io::Error::other)?;
-                }
-                if check_display {
-                    next_display_check = Instant::now() + DISPLAY_CHECK;
                 }
             }
         }
