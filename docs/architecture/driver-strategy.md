@@ -1,5 +1,7 @@
 # PW6 driver strategy
 
+This is the historical radio research backlog. The [driver-assisted port](../milestones/milestone-2b-results.md) later demonstrated AirDrop reception on the target. See the [current architecture](../architecture.md) for the implemented radio path.
+
 ## Stock userspace
 
 Keep the verified vendor monitor lifecycle and generic Data RX as the stock baseline. The first decision is whether the installed driver exposes usable raw AWDL Data TX. The stock monitor has no transmit callback, and ordinary managed TX only demonstrates Ethernet traffic. Required AWDL Action RX is also blocked at the monitor's host-side frame-type gate. An alternate management interface needs independent evidence before implementation. Stop stock-path integration if either operation has no usable stock route on the pinned module. [Installed module evidence](https://github.com/num13ru/paperdrop-probe/blob/fc722578ca8f7f6274211a1ba16ff8c87c69cf1a/docs/research/pw6-installed-wireless-driver.md) · [Coverage evidence](https://github.com/num13ru/paperdrop-probe/blob/fc722578ca8f7f6274211a1ba16ff8c87c69cf1a/docs/research/pw6-rx-coverage.md)

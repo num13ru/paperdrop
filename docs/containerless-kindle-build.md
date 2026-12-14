@@ -1,5 +1,7 @@
 # Build and deploy PaperDrop
 
+This guide covers building from source, preparing the firmware-matched helpers, deployment, and diagnostics. See [installation and first transfer](installation.md) for the Kindle workflow and [release readiness](release-readiness.md) for the archive requirements.
+
 ## Build and verify
 
 Run these commands from the PaperDrop checkout on Apple Silicon macOS, ARM64 Linux, or x86-64 Linux. The default development shell pins Rust, the ARMv7 musl target, and LLVM. Use `nix develop path:. -c` in place of `nix develop -c` when the checkout has untracked source files.
@@ -75,9 +77,26 @@ nix develop -c bash scripts/deploy.sh fetch "$kindle_usb_location"
 
 The script saves `report.log` and `status.txt` under `artifacts/hardware/` and returns a failure status when the recorded run failed.
 
-Power loss or forced termination can leave hidden `.paperdrop-*` staging directories. Review and remove stale staging while PaperDrop is stopped. A `/mnt/us/paperdrop/recovery.required` marker blocks new native sessions. Use **PaperDrop → Recover interrupted receive** in KUAL to run recovery. [Radio contract](architecture/radio-contract.md)
+See the [installation guide](installation.md#recover-after-an-interruption) for radio recovery and uninstallation.
 
-To uninstall, confirm the target Kindle and remove `/extensions/paperdrop` over MTP. The separate `/paperdrop` directory on the device contains reports and recovery state.
+## CLI commands
+
+| Command | Purpose |
+| --- | --- |
+| `paperdrop --version` | Print the application version |
+| `paperdrop capabilities` | List radio operations and the pinned Owly revision |
+| `paperdrop doctor` | Check target, driver, privileges, destination, recovery state, and TLS |
+| `paperdrop --config FILE app` | Start the interactive receiver on the Kindle |
+| `paperdrop --config FILE receive` | Run the timed diagnostic receiver, with automatic acceptance of eligible offers |
+| `paperdrop preview [DIRECTORY]` | Render offline PGM UI previews on the host |
+
+## Offline UI previews
+
+Render the deterministic sample states from the checkout without opening Kindle hardware or starting the radio. Convert selected PGM images to PNG for the [public previews](demo-recording.md).
+
+```sh
+nix develop -c cargo run --locked --release -- preview artifacts/ui-preview
+```
 
 ## Build outputs and caches
 

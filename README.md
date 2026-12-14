@@ -1,42 +1,63 @@
 # PaperDrop
 
-PaperDrop is a native AirDrop receiver for a jailbroken Kindle Paperwhite (12th generation, PW6). It targets firmware **5.17.1.0.4** with KUAL and the stock Wi-Fi driver.
+PaperDrop is an AirDrop receiver for a jailbroken **Kindle Paperwhite (12th generation, PW6)** running **firmware 5.17.1.0.4**. Send files using only Apple’s built-in AirDrop picker. Launch PaperDrop from **KUAL**, independently of KOReader. It uses the stock Kindle Wi-Fi driver with two firmware-matched kernel helpers loaded for each session.
 
-## Receive files
+## Demo
 
-1. Install PaperDrop, then unplug the Kindle from USB. [Build and deploy guide](docs/containerless-kindle-build.md)
-2. Open **PaperDrop → Launch PaperDrop** in KUAL.
-3. On the sending device, select **PaperDrop** in AirDrop. Review the offer on the Kindle and choose how to proceed.
-4. Find received files in `/mnt/us/documents` by default. Tap **EXIT** when finished to return to the Kindle interface.
+<img src="docs/media/duplicate-resolution.png" width="260" alt="Offline PaperDrop preview showing an incoming file and buttons to decline, keep both copies, or replace the existing file">
 
-PaperDrop handles one transfer at a time and shows progress as data reaches staging. When a filename is already taken, **Keep both** gives the incoming file a numbered suffix. **Replace existing** is available for eligible files and replaces them after the upload validates.
+Rendered offline from sample UI state. See the [transfer previews and recording checklist](docs/demo-recording.md).
 
-## Diagnostics and configuration
+## Features
 
-KUAL also offers **Check capabilities**, **Receive for 120 seconds**, **Recover interrupted receive**, and **Show status**. The timed diagnostic receiver automatically accepts eligible offers and keeps both copies when filenames collide.
+- Review incoming offers on the Kindle and choose whether to accept.
+- See progress based on bytes written to staging and the names of saved files.
+- Resolve duplicate filenames with **Keep both** or, for eligible files, **Replace existing**.
+- Set the receiver name and save directory. Recover supported interrupted radio sessions from KUAL.
 
-| Command | Purpose |
-| --- | --- |
-| `paperdrop --version` | Print the application version |
-| `paperdrop capabilities` | Show available radio operations and the pinned Owly revision |
-| `paperdrop doctor` | Check the device, driver, privileges, destination, recovery state, and TLS |
-| `paperdrop --config FILE app` | Open the interactive receiver |
-| `paperdrop --config FILE receive` | Run the timed diagnostic receiver |
-| `paperdrop preview [DIRECTORY]` | Render offline PGM previews on the host |
+## Requirements
 
-Change the receiver name, destination, or limits through the [Kindle configuration file](docs/containerless-kindle-build.md#configure-the-receiver).
+- Jailbroken Kindle Paperwhite (12th generation, PW6) on **5.17.1.0.4**, with its stock Wi-Fi driver and working KUAL installation.
+- The PaperDrop ARMv7 binary and the two helpers built for this exact firmware and driver.
+- A nearby compatible Apple sender using the system AirDrop picker.
+
+## Installation
+
+This checkout ships source and an MTP deployment script. For a first installation, obtain the verified build and firmware-matched helpers, then follow the [installation guide](docs/installation.md). The [build guide](docs/containerless-kindle-build.md) covers producing the required files from source.
+
+## Usage
+
+1. Disconnect USB and open **PaperDrop → Launch PaperDrop** in KUAL.
+2. When the receiver is ready, share a small file from the Apple device’s AirDrop picker and select **PaperDrop**.
+3. Review the offer on the Kindle. After accepting, wait for the saved filename. Files go to `/mnt/us/documents` by default.
+4. Tap **EXIT** and let PaperDrop return control to the Kindle before resuming normal Wi-Fi use.
+
+## How it works
+
+Owly handles AirDrop protocol messages and AWDL, Apple’s peer-to-peer wireless transport. A KoDrop-derived radio backend connects AWDL to the stock driver through firmware-matched helpers. PaperDrop owns the Kindle UI, acceptance, file validation, publication, and recovery. [Architecture](docs/architecture.md)
+
+## Compatibility
+
+Physical reports record AirDrop reception of TXT and EPUB files through the timed KUAL receiver on PW6 **5.17.1.0.4**. The standalone app has a recorded on-device display check and host-side transfer tests. Full interactive hardware acceptance, the successful sender’s exact model and OS version, and broader Apple sender coverage remain open. [Compatibility and evidence](docs/compatibility.md)
+
+## Limitations
+
+PaperDrop receives flat files, one transfer at a time, with a default 256 MiB uncompressed transfer limit. It temporarily disconnects the Kindle from its regular Wi-Fi network. Saving a file and indexing or opening it in the Kindle library are separate steps. [Transfer limits](docs/compatibility.md#transfer-limits) · [Network requirements](docs/compatibility.md#network-and-sender-requirements)
+
+## Security
+
+AirDrop traffic uses TLS. The sender name in the prompt is peer-provided and unauthenticated. Use **Launch PaperDrop** for manual approval. **Receive for 120 seconds** is a diagnostic mode that automatically accepts eligible offers and keeps both copies on collisions. [Security model](SECURITY.md)
+
+## Development and diagnostics
+
+- [Nix build, ARMv7 verification, MTP deployment, and configuration](docs/containerless-kindle-build.md)
+- [KUAL diagnostics and interrupted-session recovery](docs/installation.md#recover-after-an-interruption)
+- [Release candidate and remaining checks](docs/release-readiness.md) · [Roadmap](ROADMAP.md)
 
 ## Credits
 
-- **Owly** supplies the AWDL and AirDrop protocol implementation. PaperDrop vendors its AirDrop crate with an ARMv7 portability patch. [Owly](https://github.com/t4t5/owly) · [Snapshot and patch](vendor/owly-airdrop/UPSTREAM.md)
-- **KoDrop** is the basis for the ported radio backend and firmware-matched kernel helpers. Its session and recovery design informed the Rust implementation. [KoDrop](https://github.com/hmcneill46/kodrop.koplugin) · [Port provenance](native/UPSTREAM.md)
-- **PaperPad** provided the device evidence for the fullscreen X11 window that keeps Kindle shelf redraws off the PaperDrop screen. **PaperDrop Probe** provided early hardware and driver findings. [PaperPad](https://github.com/num13ru/paperpad) · [PaperDrop Probe](https://github.com/num13ru/paperdrop-probe)
-- **OWL** and **OpenDrop** were reference implementations for AWDL and AirDrop. [OWL](https://github.com/seemoo-lab/owl) · [OpenDrop](https://github.com/seemoo-lab/opendrop)
-- **KUAL** launches PaperDrop on the Kindle, and **mtp-rs** transfers files over USB. [KUAL](https://wiki.mobileread.com/wiki/Kindle_Unified_Application_Launcher) · [mtp-rs CLI](https://crates.io/crates/mtp-rs-cli)
-- **Inter** and **IBM Plex Mono** are the bundled UI fonts. [Inter](https://github.com/rsms/inter) · [IBM Plex](https://github.com/IBM/plex) · [Font sources](assets/fonts/SOURCES.md)
+**Owly** supplies the AirDrop and AWDL protocol code. **KoDrop** supplies the basis for the radio backend and kernel helpers. PaperPad and PaperDrop Probe provide prior Kindle work. See the [project background and full credits](docs/project-background.md).
 
 ## License
 
-PaperDrop’s original userspace code and documentation are MIT-licensed. [MIT license](LICENSE)
-
-The kernel helpers are GPL-2.0-only. The KoDrop-derived userspace code and vendored Owly retain their MIT notices. The bundled fonts are under the SIL Open Font License 1.1. [Kernel helpers](licenses/kernel-modules-GPL-2.0.txt) · [KoDrop backend](licenses/kodrop-backend-MIT.txt) · [Owly](vendor/owly-airdrop/LICENSE) · [Inter](assets/fonts/LICENSE-Inter.txt) · [IBM Plex](assets/fonts/LICENSE-IBM-Plex.txt)
+PaperDrop’s original userspace code and docs are [MIT-licensed](LICENSE). The [kernel helpers](licenses/kernel-modules-GPL-2.0.txt) are GPL-2.0-only. The [KoDrop backend](licenses/kodrop-backend-MIT.txt) and [Owly](vendor/owly-airdrop/LICENSE) carry MIT notices. The [Inter and IBM Plex Mono fonts](assets/fonts/SOURCES.md) use the SIL Open Font License 1.1.

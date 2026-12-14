@@ -50,9 +50,7 @@ Review the current checkout rather than assuming that older README or ROADMAP de
 
 ## 3. Reference Project — PaperPad
 
-Inspect:
-
-/Users/user/GIT/rust_x11_hello
+See the [PaperPad reference project](https://github.com/num13ru/paperpad).
 
 Reuse relevant, proven Kindle-side implementation components:
 
