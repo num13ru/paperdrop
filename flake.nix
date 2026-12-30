@@ -49,6 +49,12 @@
                   pkgs.nixfmt
                   pkgs.python3
                   pkgs.shellcheck
+                  pkgs.coreutils
+                  pkgs.gnutar
+                  pkgs.gzip
+                  pkgs.zip
+                  pkgs.unzip
+                  pkgs.yq-go
                 ];
               };
             }

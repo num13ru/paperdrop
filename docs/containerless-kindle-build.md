@@ -10,7 +10,7 @@ Run these commands from the PaperDrop checkout on Apple Silicon macOS, ARM64 Lin
 nix develop -c cargo fmt --all -- --check
 nix develop -c cargo clippy --locked --workspace --all-targets -- -D warnings
 nix develop -c cargo test --locked --workspace
-nix develop -c shellcheck scripts/deploy.sh kindle-extension/paperdrop/bin/run.sh kindle-extension/paperdrop/bin/status.sh
+nix develop -c shellcheck scripts/deploy.sh scripts/package-release.sh kindle-extension/paperdrop/bin/run.sh kindle-extension/paperdrop/bin/status.sh
 nix develop -c python3 scripts/test-deploy.py
 nix develop -c python3 -m json.tool kindle-extension/paperdrop/menu.json >/dev/null
 nix develop -c sh scripts/build.sh

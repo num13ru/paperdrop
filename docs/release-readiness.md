@@ -28,11 +28,11 @@ The layout comes from the script’s installer allowlist and KUAL metadata. Repo
 
 A filesystem-backed MTP simulation using the actual local candidate verified all 14 installed files, both binary checksums, KUAL metadata, and the bundled configuration. A second install was refused and left the simulated device files byte-for-byte unchanged.
 
-## Distributable release archive follow-up
+## Before publishing a draft
 
-The repository currently has no archive builder or standalone release asset. Use the existing [source checkout installation](installation.md) for developer evaluation.
+The [release workflow](releasing.md) builds a ZIP and matching source tarball. Use the [source checkout installation](installation.md) for developer evaluation until a tested release is available.
 
-- Produce a versioned archive for this exact Kindle and firmware from an allowlist of the verified payload. Include installation and recovery instructions, a checksum manifest, MIT and font notices, the kernel helper GPL-2.0-only notice, and corresponding helper source and build materials as required for binary distribution.
+- Review the source tarball, build materials, licenses and notices against the exact helper binaries being distributed.
 - Inspect the resulting archive in a clean directory and verify paths, SHA-256, modes, defaults, and both module identities. Check that the installer can use the unpacked files and the archive excludes local reports, private keys, credentials, device identifiers, and build-only inputs.
 - On the target Kindle, verify a fresh MTP install and launch from KUAL. Run real AirDrop discovery, Decline, Accept, progress, two sequential verified files, both duplicate policies, sender withdrawal, and cancellation. Check that EXIT restores the display, touchscreen, normal Wi-Fi, and power state. Exercise supported interrupted-session recovery and installation rollback during an approved hardware run.
 - Record the sender model, OS version, Wi-Fi association, Bluetooth, and AirDrop settings. Capture a real clip using the [demo checklist](demo-recording.md) when a device run is available.

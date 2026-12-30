@@ -18,19 +18,20 @@ Rendered offline from sample UI state. See the [transfer previews and recording 
 ## Requirements
 
 - Jailbroken Kindle Paperwhite (12th generation, PW6) on **5.17.1.0.4**, with its stock Wi-Fi driver and working KUAL installation.
-- The PaperDrop ARMv7 binary and the two helpers built for this exact firmware and driver.
+- A file manager that can access your Kindle over USB (MTP).
 - A nearby compatible Apple sender using the system AirDrop picker.
 
-## Installation
+## Install and update
 
-This checkout ships source and an MTP deployment script. For a first installation, obtain the verified build and firmware-matched helpers, then follow the [installation guide](docs/installation.md). The [build guide](docs/containerless-kindle-build.md) covers producing the required files from source.
+Download the **PW6 installation ZIP** from [GitHub Releases](https://github.com/num13ru/paperdrop/releases). Follow the [USB installation guide](docs/installation.md#install-the-release-zip) or [update an existing installation](docs/installation.md#manual-updates).
+
+If no ZIP is available yet, you can [build from source](docs/containerless-kindle-build.md).
 
 ## Usage
 
-1. Disconnect USB and open **PaperDrop → Launch PaperDrop** in KUAL.
-2. When the receiver is ready, share a small file from the Apple device’s AirDrop picker and select **PaperDrop**.
-3. Review the offer on the Kindle. After accepting, wait for the saved filename. Files go to `/mnt/us/documents` by default.
-4. Tap **EXIT** and let PaperDrop return control to the Kindle before resuming normal Wi-Fi use.
+1. Launch PaperDrop from KUAL. When it’s ready, share a file via AirDrop on your Apple device and select **PaperDrop**.
+2. Review the offer on the Kindle. After accepting, wait for the saved filename. Files go to `/mnt/us/documents` by default.
+3. Tap **EXIT** and let PaperDrop return control to the Kindle before resuming normal Wi-Fi use.
 
 ## How it works
 
@@ -53,6 +54,7 @@ AirDrop traffic uses TLS. The sender name in the prompt is peer-provided and una
 - [Nix build, ARMv7 verification, MTP deployment, and configuration](docs/containerless-kindle-build.md)
 - [KUAL diagnostics and interrupted-session recovery](docs/installation.md#recover-after-an-interruption)
 - [Release candidate and remaining checks](docs/release-readiness.md) · [Roadmap](ROADMAP.md)
+- [GitHub Actions and draft releases](docs/releasing.md)
 
 ## Credits
 
