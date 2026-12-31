@@ -28,18 +28,29 @@
               inherit system;
               overlays = [ (import rustOverlay) ];
             };
+            crossLinux = system != "x86_64-linux";
+            linux = import nixpkgs { system = "x86_64-linux"; };
             rust = pkgs.rust-bin.stable."1.97.1".minimal.override {
               extensions = [
                 "rustfmt"
                 "clippy"
               ];
-              targets = [ "armv7-unknown-linux-musleabihf" ];
+              targets = [
+                "armv7-unknown-linux-musleabihf"
+              ]
+              ++ pkgs.lib.optional crossLinux "x86_64-unknown-linux-gnu";
             };
           in
           {
             name = system;
             value = {
               default = pkgs.mkShell {
+                # Compile native dependencies with host LLVM and Linux headers.
+                env = pkgs.lib.optionalAttrs crossLinux {
+                  CC_x86_64_unknown_linux_gnu = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
+                  AR_x86_64_unknown_linux_gnu = "${pkgs.llvmPackages.llvm}/bin/llvm-ar";
+                  CFLAGS_x86_64_unknown_linux_gnu = "-nostdlibinc -isystem ${linux.glibc.dev}/include -isystem ${linux.linuxHeaders}/include";
+                };
                 PAPERDROP_ARM_CC = "${pkgs.llvmPackages.clang-unwrapped}/bin/clang";
                 PAPERDROP_ARM_AR = "${pkgs.llvmPackages.llvm}/bin/llvm-ar";
                 packages = [
@@ -49,6 +60,12 @@
                   pkgs.nixfmt
                   pkgs.python3
                   pkgs.shellcheck
+                  pkgs.coreutils
+                  pkgs.gnutar
+                  pkgs.gzip
+                  pkgs.zip
+                  pkgs.unzip
+                  pkgs.yq-go
                 ];
               };
             }

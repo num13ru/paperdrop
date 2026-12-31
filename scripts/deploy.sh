@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 2 || ! $2 =~ ^(0x[[:xdigit:]]+|[0-9]+)$ || ! $1 =~ ^(install|update|rollback|fetch)$ ]]; then
+if [[ $# == 1 && $1 == verify ]]; then
+    location=
+elif [[ $# == 2 && $2 =~ ^(0x[[:xdigit:]]+|[0-9]+)$ && $1 =~ ^(install|update|rollback|fetch)$ ]]; then
+    location=$2
+else
     echo 'Usage: bash scripts/deploy.sh <install|update|rollback|fetch> <Kindle USB location>' >&2
+    echo '       bash scripts/deploy.sh verify' >&2
     exit 2
 fi
-location=$2
 cd "$(dirname "${BASH_SOURCE[0]}")/.."
 
 extension=/extensions/paperdrop
@@ -15,6 +19,19 @@ modules=(
     artifacts/hardware/milestone-2b/target-build/rx-helper/kodrop_rx_probe.ko
     artifacts/hardware/milestone-2b/target-build/tx-helper/kodrop_tx_probe.ko
 )
+settings=$bundle/receive.json
+kernel_license=licenses/kernel-modules-GPL-2.0.txt
+backend_license=licenses/kodrop-backend-MIT.txt
+owly_license=vendor/owly-airdrop/LICENSE
+if [[ ! -d kindle-extension ]]; then
+    bundle=extensions/paperdrop
+    binary=$bundle/bin/paperdrop
+    modules=("$bundle/bin/kodrop_rx_probe.ko" "$bundle/bin/kodrop_tx_probe.ko")
+    settings=$bundle/bin/receive.json
+    kernel_license=$bundle/KERNEL-MODULES-LICENSE.txt
+    backend_license=$bundle/KODROP-BACKEND-LICENSE.txt
+    owly_license=$bundle/OWLY-LICENSE.txt
+fi
 module_hashes=(
     ab4ce79ee6d5a000dbe4098a6064eeb6a66f594cc6aac2caf6121373856cbc5c
     1004b520cef8884503bf855f832724821df06cb40b02ca9fe65ea7f11fa193c3
@@ -127,7 +144,7 @@ sync_support_file() {
     replace_remote "$source" "$remote"
 }
 
-if [[ $1 == install || $1 == update ]]; then
+if [[ $1 == install || $1 == update || $1 == verify ]]; then
     release=$scratch/release
     if [[ -f $binary ]]; then
         cp "$binary" "$release"
@@ -135,6 +152,21 @@ if [[ $1 == install || $1 == update ]]; then
     verify_payload "$release"
     binary_digest=$(digest "$release")
     printf '%s\n' "${binary_digest%% *}" > "$release.sha256"
+    if [[ $bundle == extensions/paperdrop ]]; then
+        cmp "$release.sha256" "$binary.sha256"
+        cmp "$release" "$binary.app"
+        cmp "$release.sha256" "$binary.app.sha256"
+        for required in "$bundle/config.xml" "$bundle/menu.json" "$bundle/bin/run.sh" \
+            "$bundle/bin/status.sh" "$kernel_license" "$backend_license" "$owly_license" "$settings"; do
+            if [[ ! -s $required ]]; then
+                echo "Missing release file: $required" >&2
+                exit 1
+            fi
+        done
+    fi
+    if [[ $1 == verify ]]; then
+        exit 0
+    fi
 fi
 
 if [[ $1 == update || $1 == rollback ]]; then
@@ -174,10 +206,10 @@ with open(sys.argv[1]) as source:
     for module in "${modules[@]}"; do
         mtp put "$module" "$extension/bin/${module##*/}" --verify
     done
-    mtp put licenses/kernel-modules-GPL-2.0.txt "$extension/KERNEL-MODULES-LICENSE.txt" --verify
-    mtp put licenses/kodrop-backend-MIT.txt "$extension/KODROP-BACKEND-LICENSE.txt" --verify
-    mtp put vendor/owly-airdrop/LICENSE "$extension/OWLY-LICENSE.txt" --verify
-    mtp put "$bundle/receive.json" "$extension/bin/receive.json" --verify
+    mtp put "$kernel_license" "$extension/KERNEL-MODULES-LICENSE.txt" --verify
+    mtp put "$backend_license" "$extension/KODROP-BACKEND-LICENSE.txt" --verify
+    mtp put "$owly_license" "$extension/OWLY-LICENSE.txt" --verify
+    mtp put "$settings" "$extension/bin/receive.json" --verify
     mtp put "$bundle/config.xml" "$extension/config.xml" --verify
     mtp put "$bundle/menu.json" "$extension/menu.json" --verify
     echo 'Unplug USB, then select PaperDrop → Launch PaperDrop in KUAL.'

@@ -1,0 +1,75 @@
+name: PaperDrop
+
+on:
+  pull_request:
+  push:
+    branches: [master]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: cachix/install-nix-action@f0447bf06aa65bf41cbcb8dc59be1676534b620c # v32.1.1
+      - uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
+      - name: Verify Linux, packaging and Kindle build
+        run: nix develop -c bash scripts/verify.sh
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: paperdrop-armv7
+          path: target/armv7-unknown-linux-musleabihf/release/paperdrop
+          if-no-files-found: error
+          retention-days: 14
+      - name: Fetch PW6 inputs
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download pw6-5.17.1.0.4-inputs --dir "$RUNNER_TEMP/inputs" \
+            -p kodrop_rx_probe.ko -p kodrop_tx_probe.ko -p pw6-5.17.1.0.4.config
+      - name: Package verified release
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        run: |
+          nix develop -c bash scripts/package-release.sh "$GITHUB_REF_NAME" \
+            "$RUNNER_TEMP/inputs" "$RUNNER_TEMP/release"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: github.event_name == 'push' && github.ref_type == 'tag'
+        with:
+          name: release
+          path: ${{ runner.temp }}/release/
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: verify
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release
+          path: release
+      - name: Create draft for device testing
+        working-directory: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft --generate-notes \
+            --title "PaperDrop $GITHUB_REF_NAME" --notes-file RELEASE-NOTES.md \
+            ./*.zip ./*.tar.gz SHA256SUMS RELEASE-NOTES.md
