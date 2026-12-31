@@ -45,18 +45,14 @@ impl Tun {
         for (out, byte) in request.ifr_name.iter_mut().zip(NAME.bytes()) {
             *out = byte as libc::c_char;
         }
+        let requested_name = request.ifr_name;
         request.ifr_ifru.ifru_flags = IFF_TUN | IFF_NO_PI | IFF_TUN_EXCL;
         // SAFETY: request remains valid and writable for this synchronous ioctl.
         if unsafe { libc::ioctl(file.as_raw_fd(), TUNSETIFF as _, &mut request) } < 0 {
             return Err(io::Error::last_os_error());
         }
-        let returned = request
-            .ifr_name
-            .iter()
-            .copied()
-            .take_while(|byte| *byte != 0)
-            .collect::<Vec<_>>();
-        if returned != NAME.as_bytes() {
+        // Include the terminating NUL, but ignore any trailing padding.
+        if request.ifr_name[..=NAME.len()] != requested_name[..=NAME.len()] {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "TUN returned another name",
