@@ -1,5 +1,8 @@
 # PaperDrop
 
+![Rust](https://img.shields.io/badge/Rust-000000?style=flat&logo=rust&logoColor=white)
+[![CI](https://github.com/num13ru/paperdrop/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/num13ru/paperdrop/actions/workflows/ci.yml)
+
 PaperDrop is an AirDrop receiver for a jailbroken **Kindle Paperwhite (12th generation, PW6)** running **firmware 5.17.1.0.4**. Send files using only Apple’s built-in AirDrop picker. Launch PaperDrop from **KUAL**, independently of KOReader. It uses the stock Kindle Wi-Fi driver with two firmware-matched kernel helpers loaded for each session.
 
 ## Demo
