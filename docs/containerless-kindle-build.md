@@ -4,21 +4,17 @@ This guide covers building from source, preparing the firmware-matched helpers, 
 
 ## Build and verify
 
-Run these commands from the PaperDrop checkout on Apple Silicon macOS, ARM64 Linux, or x86-64 Linux. The default development shell pins Rust, the ARMv7 musl target, and LLVM. Use `nix develop path:. -c` in place of `nix develop -c` when the checkout has untracked source files.
+Run the same verification script as GitHub Actions on Apple Silicon macOS, ARM64 Linux, or x86-64 Linux. Use `nix develop path:. -c` in place of `nix develop -c` when the checkout has untracked source files.
 
 ```sh
-nix develop -c cargo fmt --all -- --check
-nix develop -c cargo clippy --locked --workspace --all-targets -- -D warnings
-nix develop -c cargo test --locked --workspace
-nix develop -c shellcheck scripts/deploy.sh scripts/package-release.sh kindle-extension/paperdrop/bin/run.sh kindle-extension/paperdrop/bin/status.sh
-nix develop -c python3 scripts/test-deploy.py
-nix develop -c python3 -m json.tool kindle-extension/paperdrop/menu.json >/dev/null
-nix develop -c sh scripts/build.sh
+nix develop -c bash scripts/verify.sh
 ```
 
 `scripts/build.sh` uses Cargo's `armv7-unknown-linux-musleabihf` target with LLVM and `rust-lld`. It produces `target/armv7-unknown-linux-musleabihf/release/paperdrop` and checks that the ELF is statically linked, little-endian ARMv7, and hard-float.
 
-Run the workspace test and Clippy commands on a Linux host to exercise Linux-only code. The macOS host suite covers platform-independent code, and the ARM cross-build compiles the Kindle code. Device execution and wireless integration are separate checks. The deployment regression suite uses simulated MTP and runs without a Kindle.
+The [verification script](../scripts/verify.sh) runs formatting, Clippy, host tests, installer and packaging tests, KUAL checks and the Kindle build. On macOS and ARM64 Linux it also type-checks the x86-64 Linux workspace, including test code, using the pinned LLVM toolchain and Linux headers. To run just that check, use `nix develop -c cargo check --locked --workspace --all-targets --target x86_64-unknown-linux-gnu`.
+
+Only a Linux host runs Linux-only tests. GitHub Actions runs them natively on x86-64 Linux. Deployment tests simulate MTP. Device execution and wireless integration remain separate checks.
 
 ## Prepare to deploy
 

@@ -25,18 +25,8 @@ jobs:
             ~/.cargo/registry/cache
             ~/.cargo/git/db
           key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-      - name: Check Rust and run Linux tests
-        run: |
-          nix develop -c cargo fmt --all -- --check
-          nix develop -c cargo clippy --locked --workspace --all-targets -- -D warnings
-          nix develop -c cargo test --locked --workspace
-      - name: Check installer and KUAL files
-        run: |
-          nix develop -c shellcheck scripts/{deploy,package-release}.sh kindle-extension/paperdrop/bin/{run,status}.sh
-          nix develop -c python3 -B scripts/test-deploy.py
-          nix develop -c python3 -m json.tool kindle-extension/paperdrop/menu.json >/dev/null
-      - name: Cross-compile and verify ARMv7 ELF
-        run: nix develop -c sh scripts/build.sh
+      - name: Verify Linux, packaging and Kindle build
+        run: nix develop -c bash scripts/verify.sh
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: paperdrop-armv7
